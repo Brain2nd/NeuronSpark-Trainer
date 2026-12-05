@@ -1,4 +1,4 @@
-"""``nstrain status RUN``: where a line stands -- trainer and supervisor, checkpoints, W&B run, backup, data line,
+"""``nstrain status RUN``: where a line stands -- trainer and supervisor, checkpoints, SwanLab run, backup, data line,
 disk."""
 from __future__ import annotations
 
@@ -46,7 +46,8 @@ def status(run, log_lines: int = 8) -> dict:
                     "seq_len": (m.get("shape") or {}).get("seq_len"), "latest": latest is not None and d == latest})
     out["checkpoints"] = cks
     out["latest"] = latest.name if latest is not None else None
-    out["wandb"] = dict(_json(r / "wandb_run.json") or {}, project=cfg.wandb.project, entity=cfg.wandb.entity)
+    out["tracker"] = dict(_json(r / "tracker_run.json") or {}, project=cfg.tracker.project,
+                          workspace=cfg.tracker.workspace)
     if cfg.backup is not None:
         rec = backup.record(cfg) or {}
         mine = rec.get("repo") == cfg.backup.repo
@@ -95,9 +96,9 @@ def format_status(s: dict) -> str:
                  f"{'alive' if hb['alive'] else 'gone'}")
     L.append(f"  latest {s['latest']}; checkpoints: " + ", ".join(
         f"u{c['update']}{'*' if c['keep'] else ''}" for c in s["checkpoints"]) + "  (* kept)")
-    w = s["wandb"]
+    w = s["tracker"]
     if w.get("run_id"):
-        L.append(f"  W&B {w.get('entity') or '<default entity>'}/{w['project']}/{w['run_id']} ({w.get('kind')}, "
+        L.append(f"  SwanLab {w.get('workspace') or '<own workspace>'}/{w['project']}/{w['run_id']} ({w.get('kind')}, "
                  f"ready {w.get('ready')})")
     b = s["backup"]
     if b is not None:

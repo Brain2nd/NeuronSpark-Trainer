@@ -7,8 +7,8 @@
     nstrain data {plan,status} --work W                         nstrain data loop --work W   (one preparer process)
     nstrain data run-preparer --work W [--foreground]   the preparer under supervision (no trainer), in the background
 
-    nstrain new RUN --model ns-2b --data W [--val W] [--peak-lr ..] [--warmup-tokens ..] [--wandb-project ..]
-                    [--wandb-key-file F] [--tokens-per-update N | '[{"from":0,"to":1e10,"tokens":393216},..]']
+    nstrain new RUN --model ns-2b --data W [--val W] [--peak-lr ..] [--warmup-tokens ..] [--project ..]
+                    [--tracker-key-file F] [--tokens-per-update N | '[{"from":0,"to":1e10,"tokens":393216},..]']
                     [--weight-decay-batch N] [--ema-horizon-tokens N] [--hf-key KEY]
     nstrain branch RUN --from PARENT_RUN --at-cycle K --plan decay:25e9,long:4e9 --data W_B [--cycle-tokens ..]
     nstrain check RUN          start checks without a GPU
@@ -17,6 +17,8 @@
     nstrain train RUN          one trainer process (what the supervisor runs)
     nstrain status RUN [--json]
     nstrain stop RUN [--at-cycle-end K | --now]   nstrain rollback RUN --to UPDATE [--force]
+    nstrain tracker-import RUN [--export DIR] [--workspace WS] [--key-file F] [--public]   the line's W&B run moved
+                               to SwanLab under the same id (nstrain.tracker_import)
     nstrain backup RUN [--latest]   the checkpoint due to the line's Hugging Face repository (what the supervisor
                                runs at every validation); --latest: the newest checkpoint
     nstrain restore REPO [--hf-key KEY] [--revision R]   a line back from its backup, at the same paths
@@ -134,8 +136,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--ema-horizon-tokens", type=float,
                    help="keep the parameters' moving average with this horizon in tokens, from the warmup's end")
     p.add_argument("--shape-from", help="the preset whose run defaults a model-config file uses")
-    p.add_argument("--wandb-project", default="ns-pretrain")
-    p.add_argument("--wandb-key-file", help="a file with the line's W&B API key (default: the host's login)")
+    p.add_argument("--project", default="ns-pretrain", help="the SwanLab project")
+    p.add_argument("--tracker-key-file", help="a file with the line's SwanLab API key (default: the host's login)")
     p.add_argument("--hf-key", help=HF_KEY_HELP)
     p = sub.add_parser("branch", help="a branch line from a parent's cycle end (data fork + run.json)")
     p.add_argument("run")
@@ -173,7 +175,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("repo")
     p.add_argument("--hf-key", help="a Hugging Face key: to read a private repository; the line backs up with it")
     p.add_argument("--revision", help="a commit of the repository (default: its newest)")
-    p = sub.add_parser("rollback", help="continue the line from an earlier checkpoint as a new W&B run")
+    p = sub.add_parser("tracker-import", help="the line's W&B run moved to SwanLab under the same run id")
+    p.add_argument("run")
+    p.add_argument("--export", help="a directory with the W&B run's export (written there when it has none)")
+    p.add_argument("--workspace", help="the SwanLab workspace (default: the account's own)")
+    p.add_argument("--key-file", help="a file with the line's SwanLab API key (default: the host's login)")
+    p.add_argument("--public", action="store_true", help="the project public (when the import creates it)")
+    p = sub.add_parser("rollback", help="continue the line from an earlier checkpoint as a new SwanLab run")
     p.add_argument("run")
     p.add_argument("--to", type=int, required=True)
     p.add_argument("--force", action="store_true", help="also move checkpoints that are fork points of branches")
@@ -365,10 +373,13 @@ def _dispatch(a) -> int:
         print(f"supervisor started in the background (pid {pid}), independent of this login; `nstrain status {d}`, "
               f"log {d / 'run.log'}")
         return 0
+    if a.cmd == "tracker-import":
+        from nstrain import tracker_import
+        return tracker_import.main(a.run, a.export, a.workspace, a.key_file, a.public)
     if a.cmd == "new":
         from nstrain import ops
-        cfg = ops.new(a.run, a.model, a.data, a.val, a.name, a.peak_lr, a.warmup_tokens, a.wandb_project,
-                      a.tokens_per_update, a.shape_from, a.wandb_key_file, a.weight_decay_batch,
+        cfg = ops.new(a.run, a.model, a.data, a.val, a.name, a.peak_lr, a.warmup_tokens, a.project,
+                      a.tokens_per_update, a.shape_from, a.tracker_key_file, a.weight_decay_batch,
                       a.ema_horizon_tokens, a.hf_key)
         print(f"{cfg.run_dir / 'run.json'}: line {cfg.name}, model {a.model}, data {cfg.data_work}"
               + (f"; backup {cfg.backup.repo}" if cfg.backup is not None else ""))

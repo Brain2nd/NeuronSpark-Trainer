@@ -9,7 +9,7 @@ description = "The trainer of NeuronSpark language models: streaming data lines,
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
-# The training environment provides torch, triton, numpy, safetensors, wandb, tokenizers, pyarrow, huggingface_hub
+# The training environment provides torch, triton, numpy, safetensors, swanlab, tokenizers, pyarrow, huggingface_hub
 # and NeuronSpark; they are not declared here, so installing the trainer never changes a pinned version (a different
 # tokenizers version makes every data line refuse to load).
 dependencies = []

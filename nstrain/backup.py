@@ -18,7 +18,7 @@ so it holds one copy.  A file the repository already holds is not sent again.  T
                                     file's size and sha256; ``links``: the names of a file held under another name
                                     (on the host one file: a cycle's stream is a hard link to the open file's)
     README.md
-    run/run.json, run/wandb_run.json, run/branches.json, run/rollback.json        (those the line has)
+    run/run.json, run/tracker_run.json, run/branches.json, run/rollback.json      (those the line has)
     run/checkpoints/latest, run/checkpoints/u<N>/{model,optimizer}.safetensors, trainer.json
     data/state.json, data/progress.json, data/manifests/*.json, data/listings/*.json      the data line's state
     data/pool/<source>/*            the open files' streams and their metas
@@ -71,10 +71,10 @@ from nstrain.data.work import _write_atomic
 
 ENDPOINT = "https://huggingface.co"
 DIR = "backup"
-RUN_FILES = ("run.json", "wandb_run.json", "branches.json", "rollback.json")
+RUN_FILES = ("run.json", "tracker_run.json", "branches.json", "rollback.json")
 TEMPORARY = ("*.bin.part*", "*.bin.raw*", "*.json.tmp*")     # a crashed writer's files (nstrain.data.work)
 REGULAR_MAX = 10 << 20          # larger files are stored files (LFS) on the Hub; a smaller one may be a regular one
-LIBRARIES = ("torch", "triton", "numpy", "tokenizers", "safetensors", "pyarrow", "wandb", "huggingface_hub", "hf_xet")
+LIBRARIES = ("torch", "triton", "numpy", "tokenizers", "safetensors", "pyarrow", "swanlab", "huggingface_hub", "hf_xet")
 FORMAT = 2                      # 2: the data line's streams in the repository
 STAGE_TRIES = 5                 # readings of the data state whose streams were released meanwhile, at most
 KEY_FILE = "hf_key"             # <run_dir>/backup/hf_key: the key given with --hf-key (mode 600; never uploaded)

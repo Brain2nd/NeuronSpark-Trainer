@@ -822,7 +822,7 @@ def logout_reason() -> Optional[str]:
 
 def service_command(unit: str, cmd: List[str]) -> str:
     """The command that runs ``cmd`` (a foreground command) as a transient system service: this user, this working
-    directory and the environment nstrain reads (credentials are not copied: the service user's own W&B / Hugging Face
+    directory and the environment nstrain reads (credentials are not copied: the service user's own SwanLab / Hugging Face
     logins apply)."""
     unit = "nstrain-" + re.sub(r"[^A-Za-z0-9:_.-]", "_", unit)
     # a stop's SIGKILL only after the trainer's update and last checkpoint (systemd's default: 90 s)

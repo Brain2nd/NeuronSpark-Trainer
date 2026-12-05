@@ -57,7 +57,7 @@ def start_problems(cfg: C.RunConfig, meta: dict, data_state: dict, forking: bool
 def preflight(cfg: C.RunConfig) -> List[str]:
     """The data line loads (tokenizer file and library as at init), every recipe source is calibrated and pinned,
     every sequence length of the line has engine settings and held-out rows (of the line's revisions, holdout rule
-    and text encoding), the W&B key file and the backup's token file (when set) hold a key, huggingface_hub has
+    and text encoding), the SwanLab key file and the backup's token file (when set) hold a key, huggingface_hub has
     what the backup uses (when set)."""
     from nstrain.data.batches import val_rows
     from nstrain.data.sources import SOURCES
@@ -68,12 +68,12 @@ def preflight(cfg: C.RunConfig) -> List[str]:
     if cfg.metrics is not None and cfg.metrics != METRICS_VERSION:
         problems.append(f"the line records the metric set {cfg.metrics!r}, this nstrain computes {METRICS_VERSION!r}: "
                         f"to adopt it, set metrics to {METRICS_VERSION!r} and list \"metrics\" in allow_changes")
-    if cfg.wandb.key_file is not None:
+    if cfg.tracker.key_file is not None:
         try:
-            if not Path(cfg.wandb.key_file).read_text().strip():
-                problems.append(f"wandb.key_file {cfg.wandb.key_file} is empty")
+            if not Path(cfg.tracker.key_file).read_text().strip():
+                problems.append(f"tracker.key_file {cfg.tracker.key_file} is empty")
         except OSError as e:
-            problems.append(f"wandb.key_file {cfg.wandb.key_file} cannot be read: {e}")
+            problems.append(f"tracker.key_file {cfg.tracker.key_file} cannot be read: {e}")
     if cfg.backup is not None and cfg.backup.token_file is not None:
         try:
             if not Path(cfg.backup.token_file).read_text().strip():

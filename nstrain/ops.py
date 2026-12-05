@@ -10,12 +10,12 @@ written as ``run.json.pending``, the data is forked (its state.json is written l
 and the branch recorded in the parent's ``branches.json``; running the same command again completes an interrupted
 one.
 
-``rollback`` (offline: no supervisor or trainer may hold the line): ``rollback.json`` first (which update, which W&B
-run it supersedes), then ``latest`` -> the target, then the later checkpoints moved into ``rolled-back-<time>/``
+``rollback`` (offline: no supervisor or trainer may hold the line): ``rollback.json`` first (which update, which
+SwanLab run it supersedes), then ``latest`` -> the target, then the later checkpoints moved into ``rolled-back-<time>/``
 (removed once the line writes a checkpoint after the rollback), then the data line's cycle in training set to the
 target's (the preparer rebuilds it if it was released).  Running it again completes an interrupted rollback.  A
 checkpoint that is the fork point of a branch (``branches.json``) is not moved unless ``force``.  The next start
-continues from the target as a new W&B run (nstrain.trainer).
+continues from the target as a new SwanLab run (nstrain.trainer).
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from typing import List, Optional
 from nstrain import config as C
 from nstrain import model as M
 from nstrain import schedule as sched
-from nstrain.ckpt import Checkpoints
+from nstrain.ckpt import Checkpoints, run_of
 from nstrain.data import mixture
 from nstrain.data.work import Work, _write_atomic
 
@@ -61,8 +61,8 @@ def running(cfg: C.RunConfig) -> dict:
 
 # ---------------------------------------------------------------------- new / branch
 def new(run_dir, model: str, data_work: str, val_work: Optional[str] = None, name: Optional[str] = None,
-        peak_lr: float = 3e-4, warmup_tokens: Optional[float] = None, wandb_project: str = "ns-pretrain",
-        tokens_per_update=None, shape_from: Optional[str] = None, wandb_key_file: Optional[str] = None,
+        peak_lr: float = 3e-4, warmup_tokens: Optional[float] = None, project: str = "ns-pretrain",
+        tokens_per_update=None, shape_from: Optional[str] = None, tracker_key_file: Optional[str] = None,
         weight_decay_batch: Optional[int] = None, ema_horizon_tokens: Optional[float] = None,
         hf_key: Optional[str] = None) -> C.RunConfig:
     """A trunk-type line (warmup, then a constant rate).  ``model``: a preset name or a model-config JSON file;
@@ -70,9 +70,9 @@ def new(run_dir, model: str, data_work: str, val_work: Optional[str] = None, nam
     ``tokens_per_update``: a number, or the pieces of a batch-size ramp (nstrain.batch); ``weight_decay_batch``:
     the batch whose decay is the optimizer's weight_decay (the decay follows the batch; None: a constant decay);
     ``ema_horizon_tokens``: keep the parameters' moving average with this horizon, from the warmup's end (None:
-    none); ``wandb_key_file``: a file with the line's W&B API key (default: the host's login); ``hf_key``: a Hugging
-    Face key, the line backs up with it (nstrain.backup.enable; None: no backup).  The line records the metric set of
-    this nstrain (``metrics``)."""
+    none); ``tracker_key_file``: a file with the line's SwanLab API key (default: the host's login); ``hf_key``: a
+    Hugging Face key, the line backs up with it (nstrain.backup.enable; None: no backup).  The line records the
+    metric set of this nstrain (``metrics``)."""
     from nstrain.probes import METRICS_VERSION
     run_dir = Path(run_dir).resolve()
     if run_dir.exists() and any(run_dir.iterdir()):
@@ -95,8 +95,8 @@ def new(run_dir, model: str, data_work: str, val_work: Optional[str] = None, nam
         "schedule": [{"from": 0, "to": w, "kind": "warmup"}, {"from": w, "to": None, "kind": "constant"}],
         "ema": None if ema_horizon_tokens is None else {"horizon_tokens": float(ema_horizon_tokens), "from_tokens": w},
         "metrics": METRICS_VERSION,
-        "wandb": {"project": wandb_project,
-                  "key_file": str(Path(wandb_key_file).resolve()) if wandb_key_file else None},
+        "tracker": {"project": project,
+                    "key_file": str(Path(tracker_key_file).resolve()) if tracker_key_file else None},
         "backup": None},
         where=str(run_dir / C.RUN_FILE))
     cfg.run_dir = run_dir
@@ -262,10 +262,10 @@ def rollback(run, to: int, force: bool = False) -> str:
         if pending is None or int(pending["to"]) != to:
             if latest is not None and latest.name < target.name:
                 raise ValueError(f"update {to} is after the line's latest checkpoint {latest.name}")
-            rec_p = cfg.run_dir / "wandb_run.json"
-            source = json.loads(rec_p.read_text())["run_id"] if rec_p.exists() else meta.get("wandb_run")
+            rec_p = cfg.run_dir / "tracker_run.json"
+            source = json.loads(rec_p.read_text())["run_id"] if rec_p.exists() else run_of(meta)
             if not source:
-                raise RuntimeError(f"{cfg.name}: no W&B run to roll back from")
+                raise RuntimeError(f"{cfg.name}: no SwanLab run to roll back from")
             pending = {"to": to, "source_run": source, "time": time.time()}
         later = [d for d in sorted(cfg.ckpt_dir.glob("u[0-9]*")) if d.name > target.name]
         forks = {}
@@ -290,5 +290,5 @@ def rollback(run, to: int, force: bool = False) -> str:
         with w.lock():
             _write_atomic(w.root / "progress.json", json.dumps({"cycle": int(meta["data"]["cycle"]), "done": False}))
     return (f"{cfg.name}: latest -> {target.name}" + (f"; {len(later)} later checkpoints set aside" if later else "")
-            + f"; cycle {meta['data']['cycle']} in training; the next start continues as a new W&B run superseding "
+            + f"; cycle {meta['data']['cycle']} in training; the next start continues as a new SwanLab run superseding "
               f"{pending['source_run']}")

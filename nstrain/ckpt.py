@@ -6,7 +6,7 @@ A checkpoint is a directory ``<run_dir>/checkpoints/u<update:08d>/``::
     optimizer.safetensors   AdamW state per parameter name: ``<name>::exp_avg`` / ``::exp_avg_sq`` / ``::step``
     trainer.json            update, tokens, line, data progress (work dir, cycle, sample, manifest sha256, seed),
                             shape (rows, seq_len, accum), run config and run_dir, model config, code versions,
-                            tokenizer sha256, W&B run, skipped updates, the files' blake2b
+                            tokenizer sha256, SwanLab run, skipped updates, the files' blake2b
 
 Writing: the tensors are copied to host memory first (the training continues meanwhile), written into
 ``u<N>.tmp/``, fsynced, hashed, renamed to ``u<N>/``; then ``latest`` (one line: the directory name) is replaced
@@ -40,6 +40,12 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 from safetensors.torch import load_file, save_file
+
+
+def run_of(meta: dict) -> Optional[str]:
+    """The run id a checkpoint's meta names (``tracker_run``; ``wandb_run`` in checkpoints written before the move
+    to SwanLab, whose W&B run was imported under the same id by ``nstrain tracker-import``)."""
+    return meta.get("tracker_run") or meta.get("wandb_run")
 
 
 def _blake2b(path: Path) -> str:

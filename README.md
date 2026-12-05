@@ -4,13 +4,13 @@
 
 The trainer of [NeuronSpark](https://github.com/Brain2nd/NeuronSpark) language models: streaming data lines built from
 the open MiniCPM corpora, the training step as CUDA graphs, exact resume from any checkpoint, trunk and branch lines,
-one continuous W&B record per line, and a supervisor that keeps a line running unattended.  One package, one command:
+one continuous SwanLab record per line, and a supervisor that keeps a line running unattended.  One package, one command:
 `nstrain`.
 
 ## Installation
 
 Requirements: a Linux host with an NVIDIA datacenter Blackwell GPU (B200, GB200, B300, GB300), Python ≥ 3.10, and an
-environment with NeuronSpark's requirements (PyTorch 2.9.1, Triton 3.5.1) plus `numpy`, `safetensors`, `wandb`,
+environment with NeuronSpark's requirements (PyTorch 2.9.1, Triton 3.5.1) plus `numpy`, `safetensors`, `swanlab`,
 `tokenizers`, `pyarrow` and `huggingface_hub`.  The package declares no dependencies of its own, so installing it never
 changes a pinned version.
 
@@ -122,7 +122,7 @@ fails.
 <run>/run.log           the trainer's and the supervisor's output
 <run>/supervisor.out    the background supervisor's own output (start-up errors)
 <run>/heartbeat         time, update, stage and pid of the trainer
-<run>/wandb_run.json    the line's W&B run
+<run>/tracker_run.json  the line's SwanLab run
 <run>/supervisor.json   supervisor state: pids, launches, failures, last event
 <run>/STOP              a stop request
 <run>/branches.json     the branches forked from this line
@@ -158,7 +158,7 @@ nstrain stop runs/trunk --at-cycle-end 1
 nstrain branch runs/b1 --from runs/trunk --at-cycle 1 --plan decay:10e9,long:2e9 --data /data/lines/b1
 nstrain run runs/b1
 
-# continue from an earlier checkpoint as a new W&B run (the old run is marked superseded)
+# continue from an earlier checkpoint as a new SwanLab run (its config names the run it supersedes)
 nstrain rollback runs/trunk --to 30000
 nstrain run runs/trunk
 
@@ -172,7 +172,7 @@ nstrain run runs/trunk
 nstrain bench --model ns-2b --seq-len 32768 --rows 1 --accum 32 --ac dendritic
 ```
 
-A setting a line keeps for its whole life (tokens per update, optimizer, seeds, data and held-out lines, W&B project)
+A setting a line keeps for its whole life (tokens per update, optimizer, seeds, data and held-out lines, SwanLab project)
 is changed on purpose by editing `run.json` and listing the key in `allow_changes`; otherwise the line refuses to
 start.  The schedule only grows at its end.
 
@@ -197,11 +197,13 @@ start.  The schedule only grows at its end.
   to the fork and decays from there.  The optimizer state continues across sequence-length changes.
 * **Checkpoints.** Weights and optimizer state in fp32 (the parameters' moving average with it, when kept), the
   data position (cycle, sample, manifest sha256, the sample order's digest), the full
-  configuration, the code versions and the W&B run; written in the background, hashed (blake2b) and renamed
+  configuration, the code versions and the SwanLab run; written in the background, hashed (blake2b) and renamed
   atomically.  Each cycle end, each change of sequence length and the start of a line are kept checkpoints.
-* **W&B.** One run per line; a resumed line continues its run (the replayed updates are compared with the server's
-  copy; updates the server never received before a crash are sent again from the checkpoint, so the curve has no
-  hole), a rollback starts a new run backfilled from the old one, a branch starts a new run backfilled from its parent.
+* **SwanLab.** One run per line on SwanLab Cloud (reachable from mainland China and from outside it); a resumed line
+  continues its run (the replayed updates are compared with the server's copy; updates the server never received
+  before a crash are sent again from the checkpoint, so the curve has no hole), a rollback starts a new run backfilled
+  from the old one, a branch starts a new run backfilled from its parent.  A line logged to W&B moves to SwanLab under
+  the same run id with `nstrain tracker-import RUN` (every value read back and checked).
 * **Determinism.** The same data, state and shape give the same update: a line resumed in the same GPU mode
   reproduces the updates of an uninterrupted one (the checkpoint records the sample order's digest; a resume with
   another order is refused).  Beside other processes (a reserve set, and they are there) the line trains with the lengths' `shared`
@@ -229,13 +231,13 @@ start.  The schedule only grows at its end.
 | Event | What happens |
 |---|---|
 | The ssh login ends, the terminal closes | nothing: the supervisor (and `nstrain data run-preparer`) runs in its own session without a terminal; where systemd-logind would end the login's processes anyway (killing them at logout or when the session is idle, or a user manager without linger), the start is refused with the `systemd-run` command that runs it as a system service |
-| The trainer crashes or is killed | the supervisor resumes the line from its newest checkpoint (data position, optimizer state, W&B run); it stops after 5 failures in a row without progress.  A trainer stopped by a SIGTERM that did not come from the supervisor checkpoints and is relaunched (`nstrain stop` stops the line) |
+| The trainer crashes or is killed | the supervisor resumes the line from its newest checkpoint (data position, optimizer state, SwanLab run); it stops after 5 failures in a row without progress.  A trainer stopped by a SIGTERM that did not come from the supervisor checkpoints and is relaunched (`nstrain stop` stops the line) |
 | The GPU hangs (no heartbeat for 30 min) | the trainer is killed and restarted; if it does not exit, the supervisor stops and reports it |
-| Another process appears on the GPU | with `guards.share_reserve_gb` set the line goes on beside it, inside the same process (no restart: weights, optimizer state, the data position and the W&B run stay as they are): at the check that sees it (`guards.gpu_check_every` updates) the trainer releases its engine and arena, holds at once all of the GPU's memory but what the other processes may still take -- the reserve less what they use, adjusted at every check from then on: they cannot grow past the reserve (an allocation past it fails in them) -- and captures each length's `shared` shape (measured for that reserve by `nstrain tune --shared`; a start without one is refused) in the new arena (`nstrain.gpu.Arena`); what it holds stays held, but for a 4 GiB slack it gives back while it captures an engine; what they free is held again only past their reserve (the free memory is read between two readings of theirs).  The memory is free for anything to take only in the gap between the close of the old arena and the hold of the new one (one round of cudaFree / cudaMalloc).  Once they have been gone for 3 checks the line takes the GPU back the same way and trains with its own shapes again, so it runs at full speed whenever it is alone.  When they use more than the reserve and the shapes' margin -- at a start, at a check, or taken in that gap so that the capture beside them runs out of memory -- the trainer checkpoints and exits, and the supervisor relaunches it once they fit or the GPU is free.  Without a reserve the trainer checkpoints and exits, and the supervisor waits until the GPU is free.  A crash while another process is (or was at the trainer's last check) on the GPU is not counted as a failure; after 3 crashes beside them without progress the line waits for a free GPU |
+| Another process appears on the GPU | with `guards.share_reserve_gb` set the line goes on beside it, inside the same process (no restart: weights, optimizer state, the data position and the SwanLab run stay as they are): at the check that sees it (`guards.gpu_check_every` updates) the trainer releases its engine and arena, holds at once all of the GPU's memory but what the other processes may still take -- the reserve less what they use, adjusted at every check from then on: they cannot grow past the reserve (an allocation past it fails in them) -- and captures each length's `shared` shape (measured for that reserve by `nstrain tune --shared`; a start without one is refused) in the new arena (`nstrain.gpu.Arena`); what it holds stays held, but for a 4 GiB slack it gives back while it captures an engine; what they free is held again only past their reserve (the free memory is read between two readings of theirs).  The memory is free for anything to take only in the gap between the close of the old arena and the hold of the new one (one round of cudaFree / cudaMalloc).  Once they have been gone for 3 checks the line takes the GPU back the same way and trains with its own shapes again, so it runs at full speed whenever it is alone.  When they use more than the reserve and the shapes' margin -- at a start, at a check, or taken in that gap so that the capture beside them runs out of memory -- the trainer checkpoints and exits, and the supervisor relaunches it once they fit or the GPU is free.  Without a reserve the trainer checkpoints and exits, and the supervisor waits until the GPU is free.  A crash while another process is (or was at the trainer's last check) on the GPU is not counted as a failure; after 3 crashes beside them without progress the line waits for a free GPU |
 | A checkpoint write is interrupted | the partial write is discarded at the next start |
 | The data source is unreachable, the preparer crashes | the preparer restarts with backoff and resumes the cycle with the same files; the trainer waits; a long wait or repeated preparer failures are notified |
 | The disk fills up | the preparer waits for space; the trainer checkpoints while there is room and stops for the operator |
-| W&B is unreachable | calls are retried with backoff (2 h by default) |
+| SwanLab is unreachable | the start of a run is retried with backoff (2 h by default); during the run the client keeps every row it has not delivered and retries without limit (a 5-minute outage: every row on the server afterwards) |
 | A run of non-finite updates | skipped one by one; the line stops after too many in a row |
 | The supervisor dies | the trainer stops at the next update boundary with a checkpoint |
 | The host is lost (a rented server expires) | with `backup` set, the line continues on another host from the checkpoint of its last validation (`nstrain restore`, see Backup) |
@@ -267,10 +269,10 @@ holds.  The key is sent to huggingface.co only.
 
 To continue the line on another host: the same environment (`nstrain restore` prints the library versions that
 differ: the data order depends on them), the line's paths free (its run directory, data line, held-out streams and
-tokenizer return to the paths they had), the W&B key at the path `run.json` names; then `nstrain restore
+tokenizer return to the paths they had), the SwanLab key at the path `run.json` names; then `nstrain restore
 <account>/<name> --hf-key KEY` and `nstrain run RUN`.  `restore` downloads the repository at one commit, checks every
 file against `BACKUP.json`, puts each where it was (the hard links too) and keeps the key for the line's backup; the
-trainer continues from the checkpoint as on its own host: data position, optimizer state, W&B run.
+trainer continues from the checkpoint as on its own host: data position, optimizer state, SwanLab run.
 
 ## Disk space
 
@@ -278,7 +280,7 @@ A line's disk use is bounded.  After every checkpoint only these stay: the check
 checkpoints (start of the line, cycle ends, stage ends: the points a branch or a later stage continues from), and the
 newest `checkpoints.keep_last` rolling checkpoints.  Everything else is removed automatically: older rolling
 checkpoints, checkpoints of an abandoned continuation, checkpoints set aside by a rollback (once the line has moved
-on), partial writes.  Consumed data cycles are deleted by the preparer, also when a line stops.  The W&B client's local
+on), partial writes.  Consumed data cycles are deleted by the preparer, also when a line stops.  The SwanLab client's local
 files of cleanly finished runs are removed at the next start; logs over 256 MB are rotated.
 
 ## Code layout
@@ -287,7 +289,7 @@ files of cleanly finished runs are removed at the next start; logs over 256 MB a
 nstrain/cli.py         the command line            nstrain/config.py      run.json
 nstrain/trainer.py     the training loop           nstrain/supervise.py   the supervisor
 nstrain/checks.py      start checks                nstrain/ops.py         new, branch, rollback, stop, check
-nstrain/ckpt.py        checkpoints                 nstrain/wb.py          W&B continuity
+nstrain/ckpt.py        checkpoints                 nstrain/tracker.py     SwanLab continuity
 nstrain/engine.py      the CUDA-graph step         nstrain/flat_adamw.py  AdamW over flat buffers
 nstrain/schedule.py    learning-rate schedules     nstrain/model.py       model presets, construction, groups
 nstrain/status.py      status                      nstrain/bench.py       throughput

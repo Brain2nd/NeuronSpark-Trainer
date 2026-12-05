@@ -3,9 +3,9 @@
 ``NSTRAIN_GPUS=N`` (N > 1; the GPUs are the first N of ``CUDA_VISIBLE_DEVICES``) makes the trainer the leader of N
 replicas of the training step (:mod:`nstrain.data_parallel`): it starts N - 1 follower processes (``nstrain follow
 <run>``, one per further GPU), each of which holds the model and the optimizer and nothing else of the line.  The
-leader does everything a trainer does -- the data, the schedule, the checkpoints, the validations, W&B, the guards on
-its own GPU -- and before each step the replicas make together it broadcasts a command (8 float64 values, then the
-command's tensors; NCCL, in the one order every replica follows):
+leader does everything a trainer does -- the data, the schedule, the checkpoints, the validations, SwanLab, the
+guards on its own GPU -- and before each step the replicas make together it broadcasts a command (8 float64
+values, then the command's tensors; NCCL, in the one order every replica follows):
 
     STATE    the leader's weights, buffers and optimizer state on every replica (``DataParallel.broadcast_``):
              before the first engine, after the checkpoint's load or the launch calibration
@@ -26,13 +26,13 @@ command's tensors; NCCL, in the one order every replica follows):
              the bf16 values are gathered, collectives): before and after the leader's validation of the average
 
 What a checkpoint of a line on N GPUs holds is what a one-GPU checkpoint holds, written by the leader after GATHER and
-CHECK: the fp32 weights and the buffers, the moments and the step count, the data position, the counters, the W&B
-run, the rows logged since the checkpoint before, and the update's shape (micro-batch rows, length, micro-batches of
-the whole update), plus ``gpus`` (N, for the record).  Nothing of a replica is kept: the split of the optimizer is
-made again from the whole state (the same parts for the same N), the bf16 values are the fp32 weights rounded, the
-gradient buffers are empty at an update boundary, the training forward draws no random numbers, and a follower gets
-its state from the leader (STATE; it then loads its own state dict, so that what a module derives when a state is
-loaded -- the hippocampal layers' PKM flag -- is derived there too).  A line may continue on another N.
+CHECK: the fp32 weights and the buffers, the moments and the step count, the data position, the counters, the SwanLab
+run, the rows logged since the checkpoint before, and the update's shape (micro-batch rows, length, micro-batches of the
+whole update), plus ``gpus`` (N, for the record).  Nothing of a replica is kept: the split of the optimizer is made
+again from the whole state (the same parts for the same N), the bf16 values are the fp32 weights rounded, the gradient
+buffers are empty at an update boundary, the training forward draws no random numbers, and a follower gets its state
+from the leader (STATE; it then loads its own state dict, so that what a module derives when a state is loaded -- the
+hippocampal layers' PKM flag -- is derived there too).  A line may continue on another N.
     EXIT     release the engine, leave the process group, exit
 
 The line's arithmetic does not change with N: an update is the same ``tokens_per_update`` tokens in the same

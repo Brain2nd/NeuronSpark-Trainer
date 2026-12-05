@@ -68,10 +68,12 @@
    "kind": "constant"
   }
  ],
- "wandb": {
+ "tracker": {
   "project": "ns-pretrain",
-  "entity": null,
-  "retry_s": 7200.0
+  "workspace": null,
+  "retry_s": 7200.0,
+  "key_file": null,
+  "public": false
  },
  "ema": {
   "horizon_tokens": 2000000000.0,

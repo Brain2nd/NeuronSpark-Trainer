@@ -7,17 +7,18 @@ The line's run directory (see nstrain.config for run.json)::
     checkpoints/        u<update>/ (nstrain.ckpt), latest; stale-*/, rolled-back-*/ (moved aside, never read)
     run.log             the trainer's and the supervisor's output (written by the supervisor)
     heartbeat           {time, update, stage, pid}: after every update and every step that can take long (loading,
-                        calibration, CUDA-graph capture, each validation source, waiting for data, W&B retries)
-    wandb_run.json      the line's W&B run (nstrain.wb.RunRecord)
+                        calibration, CUDA-graph capture, each validation source, waiting for data, SwanLab retries)
+    tracker_run.json    the line's SwanLab run (nstrain.tracker.RunRecord)
     trainer.lock        one trainer per line
     STOP                stop with a checkpoint: empty = at the next update boundary, {"at_cycle_end": k} = after the
                         last update of cycle k (``nstrain stop``); renamed STOP.honored-<update> when honored
                         (nstrain.proc.honor_stop)
-    wandb/              the W&B client's local files (those of runs that finished cleanly are removed at the next
+    swanlab/            the SwanLab client's local files (those of runs that finished cleanly are removed at the next
                         start)
-    rollback.json       written by `nstrain rollback`: this start continues as a new W&B run (removed once it exists)
+    rollback.json       written by `nstrain rollback`: this start continues as a new SwanLab run (removed once it
+                        exists)
 
-Every update's row (W&B, run.log every ``print_every``) holds what the step computes anyway: the loss terms, the
+Every update's row (SwanLab, run.log every ``print_every``) holds what the step computes anyway: the loss terms, the
 gradient norm, the groups' and the layers' (``param_bucket``), the rate, the weight decay and the tokens of the
 update (a batch-size ramp, nstrain.batch, changes them along the line), the data position, the throughput.  Every
 ``validation.every_tokens`` the held-out rows of the training length and of the model's longest context are read
@@ -51,7 +52,7 @@ The GPU to itself, the line trains with each length's own shape; its arena (nstr
 GPU's memory but a capture's slack, in large blocks (``_hold_all``), and every allocation of the engine's warm-up and
 capture and of the validation rows of any length is served from them.  With ``guards.share_reserve_gb`` set it also
 trains beside other processes, and changes mode inside the process, at a check (``_switch``; nothing else moves:
-weights, optimizer state, the data position and the W&B run stay as they are): when they appear (in the slack, at
+weights, optimizer state, the data position and the SwanLab run stay as they are): when they appear (in the slack, at
 first) it releases its engine and arena, holds at once all of the GPU but what they may still take -- the reserve
 less what they use (nstrain.gpu.hold_memory, adjusted at every check: they cannot grow past the reserve) -- and
 captures the length's ``shared`` shape (measured for that reserve by ``nstrain tune --shared``; a start without one
@@ -86,7 +87,7 @@ from nstrain import model as M
 from nstrain import replicas
 from nstrain import schedule as sched
 from nstrain.checks import preflight, start_problems
-from nstrain.ckpt import Checkpoints, snapshot
+from nstrain.ckpt import Checkpoints, run_of, snapshot
 from nstrain.data.batches import Line, Prefetch, val_rows
 from nstrain.data.stream import ORDER_FORMAT
 from nstrain.engine import StepEngine
@@ -97,7 +98,7 @@ from nstrain.gpu import (CAPTURE_SLACK_GIB, GpuBusy, GpuCheckFailed, beside_limi
 from nstrain.probes import (METRICS_VERSION, DocPosition, dendritic_line, dendritic_metrics, hippocampal_line,
                             hippocampal_metrics, optimizer_metrics)
 from nstrain.proc import honor_stop
-from nstrain.wb import RunRecord, Tracker
+from nstrain.tracker import RunRecord, Tracker
 from neuronspark.utils.probe import DendriticProbe, HippocampalProbe, probing
 
 
@@ -269,8 +270,8 @@ class Trainer:
         from nstrain.gpu import Arena
         self.arena = Arena()                                         # the engines', calibration's, validation's memory
         self.slack = self.slack_pool = None                          # (_slack_in)
-        if self.shared:                                              # from here on -- the wait for data, W&B -- they
-            self._slack_in(self._others(None))                       # get the reserve, no more
+        if self.shared:                                              # from here on -- the wait for data, the tracker --
+            self._slack_in(self._others(None))                       # they get the reserve, no more
         if c.stop_at_tokens is not None and self.tokens >= c.stop_at_tokens:
             print(f"line {c.name}: stop_at_tokens {c.stop_at_tokens:.0f} reached (update {self.update}); nothing to "
                   "train", flush=True)                               # (not waiting for the next cycle's data)
@@ -306,10 +307,16 @@ class Trainer:
             self.last_ckpt = 0
 
         wcfg = dict(c.to_dict(), run_dir=str(self.root), model_config=self.model_cfg, code=self.code)
-        self.wb = Tracker(c.wandb.project, c.name, wcfg, c.wandb.entity, retry_s=c.wandb.retry_s,
-                          on_wait=lambda: self._beat("wandb"), local_dir=self.root, key_file=c.wandb.key_file)
+        t = c.tracker
+        self.wb = Tracker(t.project, c.name, wcfg, t.workspace, retry_s=t.retry_s,
+                          on_wait=lambda: self._beat("swanlab"), local_dir=self.root, key_file=t.key_file,
+                          public=t.public)
         self.wb.clean_local()
-        self.rec = RunRecord(self.root / "wandb_run.json")
+        self.rec = RunRecord(self.root / "tracker_run.json")
+        legacy = self.root / "wandb_run.json"
+        if legacy.exists() and self.rec.load() is None:
+            raise NeedsOperator(f"{legacy}: the line's W&B run has not been moved to SwanLab "
+                                f"(`nstrain tracker-import {self.root}`)")
         self.run_id = self._open_run(meta, forking=src is not None and latest is None)
         if latest is not None:
             self._resend()
@@ -355,7 +362,7 @@ class Trainer:
         os.replace(tmp, self.root / "heartbeat")
 
     def _rollback_marker(self, latest):
-        """rollback.json (``nstrain rollback``): {"to": update, "source_run": the W&B run it supersedes}."""
+        """rollback.json (``nstrain rollback``): {"to": update, "source_run": the SwanLab run it supersedes}."""
         p = self.root / "rollback.json"
         if not p.exists():
             return None
@@ -366,7 +373,7 @@ class Trainer:
         return m
 
     def _resend(self) -> None:
-        """Rows of updates up to this checkpoint that the W&B server never received (a crash before the client
+        """Rows of updates up to this checkpoint that the SwanLab server never received (a crash before the client
         delivered them) are logged again from the rows the checkpoints carry."""
         rows = {}
         for d in self.ckpts.complete():
@@ -382,10 +389,10 @@ class Trainer:
         for k in late:
             self.wb.log(k, rows[k])
         if late:
-            print(f"W&B: re-sent updates {late[0]}..{late[-1]} ({len(late)}) the server never received", flush=True)
+            print(f"swanlab: re-sent updates {late[0]}..{late[-1]} ({len(late)}) the server never received", flush=True)
         if holes:
-            print(f"warning: the W&B run lacks updates {holes[:20]} below its last one ({top}); they cannot be sent "
-                  "again", flush=True)
+            print(f"warning: the SwanLab run lacks updates {holes[:20]} below its last one ({top}); they cannot be "
+                  "sent again", flush=True)
 
     def _next_update(self, at: int):
         """The next update (of cycle ``at`` or later); None at the end of the line or when a stop is requested while
@@ -405,10 +412,10 @@ class Trainer:
                 print(f"update {self.update}: waiting for prepared data ({waited} min)", flush=True)
 
     def _open_run(self, meta, forking: bool) -> str:
-        """The line's W&B run (see nstrain.wb), continued from wandb_run.json or created; the id is recorded before
-        the run is created and marked ready once the server holds its backfill, so a restart at any point completes
-        the same run.  A
-        rollback marker makes a new run (once: a restart finds the rollback's run in the record and continues it)."""
+        """The line's SwanLab run (see nstrain.tracker), continued from tracker_run.json or created; the id is
+        recorded before the run is created and marked ready once the server holds its backfill, so a restart at any
+        point completes the same run.  A rollback marker makes a new run (once: a restart finds the rollback's run in
+        the record and continues it)."""
         rec = self.rec.load()
         if rec is not None and not rec["ready"]:                     # a creation / backfill cut short: finish it
             self.wb.create(rec["run_id"], self._run_config(rec["kind"], rec["source"], rec["source_step"]))
@@ -426,15 +433,16 @@ class Trainer:
                     self.wb.finish()
                 rec = {"run_id": self._new_run("rollback", m["source_run"], int(m["to"]))}
             (self.root / "rollback.json").unlink()
-            print(f"rollback to update {m['to']}: W&B run {rec['run_id']} (supersedes {m['source_run']})", flush=True)
+            print(f"rollback to update {m['to']}: SwanLab run {rec['run_id']} (supersedes {m['source_run']})",
+                  flush=True)
             if self.wb.run is None:
                 self.wb.resume(rec["run_id"], self.update)
             return rec["run_id"]
         if rec is None:
             if forking:                                              # a branch: the parent's checkpoint
-                return self._new_run("branch", meta["wandb_run"], self.update)
-            if meta is not None and meta.get("wandb_run"):           # a line checkpointed before the record existed
-                rec = self.rec.save({"run_id": meta["wandb_run"], "kind": "start", "source": None,
+                return self._new_run("branch", run_of(meta), self.update)
+            if meta is not None and run_of(meta):                    # a line checkpointed before the record existed
+                rec = self.rec.save({"run_id": run_of(meta), "kind": "start", "source": None,
                                      "source_step": None, "ready": True})
             else:
                 return self._new_run("start", None, None)
@@ -456,7 +464,7 @@ class Trainer:
 
     @staticmethod
     def _run_config(kind: str, source, step) -> dict:
-        """The W&B config entries of a run's origin."""
+        """The config entries of a run's origin."""
         return {"rollback": {"rollback_of": source, "rollback_step": step},
                 "branch": {"parent_run": source, "parent_step": step}}.get(kind, {})
 
@@ -470,9 +478,9 @@ class Trainer:
         back to the driver -- and a new arena is made: beside them it holds at once all of the GPU but what they may
         still take (the reserve less their ``others`` GB) and keeps the capture slack (``_slack_in``); alone, the
         next update's capture holds all of the GPU but the slack (``_hold_all``).  The next update captures the
-        length's shape of the new mode (``_engine_for``).  Weights, optimizer state, the data position and the W&B
-        run do not move.  Nothing is printed between the close and the hold: that gap is the only time the memory is
-        free for anything to take."""
+        length's shape of the new mode (``_engine_for``).  Weights, optimizer state, the data position and the
+        SwanLab run do not move.  Nothing is printed between the close and the hold: that gap is the only time the
+        memory is free for anything to take."""
         import gc
         from nstrain.gpu import Arena
         if self.engine is not None:
@@ -616,7 +624,7 @@ class Trainer:
                          "seed": c.data_seed, "order": ORDER_FORMAT, "order_digest": order},
                 "shape": shape, "run": c.to_dict(), "model_config": self.model_cfg, "code": self.code,
                 "gpus": 1 if self.replicas is None else self.replicas.world,
-                "wandb_run": run_id, "time": time.time()}
+                "tracker_run": run_id, "time": time.time()}
         self.ckpts.save(self.update, ms, os_, meta, keep=keep, background=background)
         self.last_ckpt = self.update
 
@@ -884,7 +892,7 @@ class Trainer:
     def _mix_check(self) -> dict:
         """The strata of the samples read since the last check against the cycles' plans: the largest deviation in
         standard deviations (``data/mix_z``; binomial, a random order keeps it under ~5).  Past MIX_ALARM_Z the data
-        are not mixed as planned: a W&B alert, and the line stops with a checkpoint for the operator (a defect in
+        are not mixed as planned: an alert, and the line stops with a checkpoint for the operator (a defect in
         the data's order costs every update trained on it)."""
         worst, name = 0.0, None
         tot: Dict[str, float] = {}
@@ -1008,7 +1016,7 @@ class Trainer:
                    "perf/tok_per_s": u.inputs.numel() / max(now - last_t, 1e-9)}
             last_t = now
             if not diverged and not self.wb.check_replay(self.update, row, shared=int(self.shared)):
-                diverged = True                                      # the line stays in its run (nstrain.wb)
+                diverged = True                                      # the line stays in its run (nstrain.tracker)
                 print(f"update {self.update}: replay differs from the server's copy (recomputed with another "
                       "micro-batch shape, or not the same computation); the server keeps its rows and the run "
                       "continues after its last step", flush=True)

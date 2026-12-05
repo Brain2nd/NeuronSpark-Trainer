@@ -1,10 +1,10 @@
 """The configuration of a training line: ``<run_dir>/run.json``.
 
 A line (the trunk, a branch, a test line) is a directory; ``run.json`` is its configuration, everything the line
-produces lives next to it (checkpoints/, run.log, heartbeat, wandb_run.json, supervisor.json; see nstrain.trainer)::
+produces lives next to it (checkpoints/, run.log, heartbeat, tracker_run.json, supervisor.json; see nstrain.trainer)::
 
     {
-     "name": "trunk",                         # W&B run name
+     "name": "trunk",                         # SwanLab run name
      "model": {"vocab_size": 130560, ...},    # NeuronSparkConfig fields (written from a preset by `nstrain new`)
      "data_work": "/data/trunk",              # the line's data work directory (nstrain.data.work)
      "val_work": "/data/trunk",               # the work directory holding the held-out streams (val/)
@@ -44,8 +44,10 @@ produces lives next to it (checkpoints/, run.log, heartbeat, wandb_run.json, sup
                     "preparer": {"lookahead": 1, "min_free_gb": 200, "dl_workers": 8, "tok_workers": 8, "rayon": 8}},
      "allow_changes": [],                     # FROZEN keys allowed to differ from the line's checkpoints (on purpose)
      "print_every": 10,
-     "wandb": {"project": "ns-pretrain", "entity": null, "retry_s": 7200,
-               "key_file": null},               # a file with the line's W&B API key (null: the host's login)
+     "tracker": {"project": "ns-pretrain", "workspace": null, "retry_s": 7200,   # SwanLab (nstrain.tracker);
+                 "key_file": null,            # workspace null: the account's own; key_file: a file with the line's
+                 "public": false},            # SwanLab API key (null: the host's login); public: the visibility
+                                              # given when the first run creates the project
      "backup": {"repo": "<account>/<name>",   # set by --hf-key KEY (nstrain new / run): the Hugging Face repository
                 "token_file": null,           # that holds what a resume needs, overwritten at every validation
                 "private": false}             # (nstrain.backup); token_file: the file with the key (null: the host's
@@ -150,12 +152,13 @@ class Supervisor:
 
 
 @dataclass
-class Wandb:
-    project: str
-    entity: Optional[str] = None
+class Tracker:
+    project: str                    # the SwanLab project (nstrain.tracker)
+    workspace: Optional[str] = None     # the user or organisation that holds it; null: the account's own
     retry_s: float = 7200.0
-    key_file: Optional[str] = None  # a file holding this line's W&B API key (the line's account; the host's login,
-                                    # ~/.netrc, stays as it is); null: the host's login
+    key_file: Optional[str] = None  # a file holding this line's SwanLab API key (the line's account; the host's
+                                    # login stays as it is); null: the host's login
+    public: bool = False            # the visibility given when the first run creates the project
 
 
 @dataclass
@@ -175,7 +178,7 @@ class RunConfig:
     lengths: Dict[int, Length]
     optimizer: Optimizer
     schedule: List[dict]
-    wandb: Wandb
+    tracker: Tracker
     seed: int
     data_seed: int
     fork_from: Optional[str] = None
@@ -226,23 +229,28 @@ class RunConfig:
 # FROZEN keys (see frozen_view); a branch does not inherit FORK_FREE
 FROZEN = ("tokens_per_update", "lengths.micro_rows", "seed", "data_seed", "data_work", "val_work", "validation.rows",
           "optimizer.peak_lr", "optimizer.betas", "optimizer.eps", "optimizer.weight_decay",
-          "optimizer.weight_decay_batch", "optimizer.lexical_lr_mult", "optimizer.grad_clip", "wandb.project",
-          "wandb.entity", "wandb.key_file", "ema", "metrics")
+          "optimizer.weight_decay_batch", "optimizer.lexical_lr_mult", "optimizer.grad_clip", "tracker.project",
+          "tracker.workspace", "tracker.key_file", "ema", "metrics")
 FORK_FREE = ("data_work", "data_seed", "lengths.micro_rows")
 APPEND_ONLY = ("tokens_per_update",)       # frozen up to the checkpoint's token, extendable past it (nstrain.batch)
 CHANGEABLE = FROZEN + ("model", "schedule", "run_dir")                    # what allow_changes may name
 
 
 def frozen_view(d: dict) -> dict:
-    """The FROZEN values of a run config in its JSON form."""
-    opt, wb = d.get("optimizer", {}), d.get("wandb", {})
+    """The FROZEN values of a run config in its JSON form (a config written before the move to SwanLab names the
+    tracker ``wandb``, its workspace ``entity``)."""
+    opt = d.get("optimizer", {})
+    tr = d.get("tracker") or {"project": d.get("wandb", {}).get("project"),
+                              "workspace": d.get("wandb", {}).get("entity"),
+                              "key_file": d.get("wandb", {}).get("key_file")}
     return {"tokens_per_update": d.get("tokens_per_update"),
             "lengths.micro_rows": {str(k): v.get("micro_rows") for k, v in d.get("lengths", {}).items()},
             "seed": d.get("seed"), "data_seed": d.get("data_seed"), "data_work": d.get("data_work"),
             "val_work": d.get("val_work"), "validation.rows": d.get("validation", {}).get("rows"),
             **{f"optimizer.{k}": opt.get(k) for k in ("peak_lr", "betas", "eps", "weight_decay", "weight_decay_batch",
                                                       "lexical_lr_mult", "grad_clip")},
-            "wandb.project": wb.get("project"), "wandb.entity": wb.get("entity"), "wandb.key_file": wb.get("key_file"),
+            "tracker.project": tr.get("project"), "tracker.workspace": tr.get("workspace"),
+            "tracker.key_file": tr.get("key_file"),
             "ema": d.get("ema"), "metrics": d.get("metrics")}
 
 
@@ -284,6 +292,9 @@ def load(run) -> RunConfig:
 
 
 def from_dict(d: dict, where: str = "run config") -> RunConfig:
+    if "wandb" in d:
+        raise ValueError(f"{where}: the section \"wandb\" is replaced by \"tracker\" (SwanLab): move the line's W&B "
+                         "run with `nstrain tracker-import RUN`, which also rewrites the section")
     cfg = _build(RunConfig, d, where)
     problems = validate(cfg)
     if problems:
@@ -382,11 +393,11 @@ def validate(c: RunConfig) -> List[str]:
         p.append(f"allow_changes: unknown {bad} (one of {CHANGEABLE})")
     if c.print_every < 1:
         p.append("print_every >= 1")
-    if not c.wandb.project:
-        p.append("wandb.project must be set")
-    k = c.wandb.key_file
+    if not c.tracker.project:
+        p.append("tracker.project must be set")
+    k = c.tracker.key_file
     if k is not None and not Path(k).is_absolute():
-        p.append(f"wandb.key_file {k!r} must be an absolute path")    # (that it exists: the start checks)
+        p.append(f"tracker.key_file {k!r} must be an absolute path")  # (that it exists: the start checks)
     b = c.backup
     if b is not None:
         if not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", b.repo):
