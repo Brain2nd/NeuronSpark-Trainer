@@ -202,8 +202,11 @@ start.  The schedule only grows at its end.
 * **SwanLab.** One run per line on SwanLab Cloud (reachable from mainland China and from outside it); a resumed line
   continues its run (the replayed updates are compared with the server's copy; updates the server never received
   before a crash are sent again from the checkpoint, so the curve has no hole), a rollback starts a new run backfilled
-  from the old one, a branch starts a new run backfilled from its parent.  A line logged to W&B moves to SwanLab under
-  the same run id with `nstrain tracker-import RUN` (every value read back and checked).
+  from the old one, a branch starts a new run backfilled from its parent.  Until 2026-12-05 the trainer logged to
+  Weights & Biases (not reachable from mainland China); the runs logged there stay on W&B as they were, e.g. the 2B
+  trunk's first 31.5B tokens at https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf, which continues
+  on SwanLab under the same run id (https://swanlab.cn/@Brain2nd/ns-pretrain/runs/3wyvdeuf).  A line logged to W&B
+  moves to SwanLab with `nstrain tracker-import RUN`: every value is copied and read back, nothing on W&B changes.
 * **Determinism.** The same data, state and shape give the same update: a line resumed in the same GPU mode
   reproduces the updates of an uninterrupted one (the checkpoint records the sample order's digest; a resume with
   another order is refused).  Beside other processes (a reserve set, and they are there) the line trains with the lengths' `shared`
