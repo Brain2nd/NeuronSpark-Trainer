@@ -36,7 +36,10 @@ Before a commit the checkpoint's files are checked against their blake2b (a dama
 repository's), after it every file the repository holds against the upload (sha256 of a stored file, git blob id of a
 small one).  A repository that holds another line's backup, or files no backup wrote, is refused: an upload replaces
 a repository's whole content.  The key goes to huggingface.co only (``ENDPOINT``; a download mirror set in
-``HF_ENDPOINT`` never sees it) and is never printed; it is written only to ``hf_key``.  Every request has a timeout
+``HF_ENDPOINT`` never sees it), unless run.json's ``backup.endpoint`` names a mirror that forwards the backup's
+requests with it (hf-mirror.com, on a host that does not reach huggingface.co: every call of an upload, a clean and
+the owner check works through it, a listing's next page asked of it, files sent by LFS); it is never printed and is
+written only to ``hf_key``.  Every request has a timeout
 (nstrain.data.hf.hub_timeouts): one that stalls fails the upload, which the supervisor starts again.
 
 ``nstrain restore REPO --hf-key KEY`` puts a line back on another host at the same absolute paths (the checkpoints and
@@ -101,21 +104,40 @@ def token(token_file: Optional[str]) -> Optional[str]:
     return t
 
 
-def _client(key: Optional[str]):
-    """The backup's Hugging Face client: huggingface.co with ``key``, every request under a timeout."""
+def _mirror(endpoint: str) -> None:
+    """This process's Hub requests through the mirror ``endpoint``: a listing's next page (the Hub's Link header names
+    huggingface.co) asked of the mirror, and files sent by LFS, not Xet (on the GB300 through hf-mirror.com: Xet
+    0.8 MB/s, LFS 8-12 MB/s)."""
+    from huggingface_hub import constants
+    from huggingface_hub.utils import _pagination
+    constants.HF_HUB_DISABLE_XET = True
+    nxt = getattr(_pagination._get_next_page, "nstrain_next", _pagination._get_next_page)
+
+    def next_page(r):
+        u = nxt(r)
+        return u.replace(ENDPOINT, endpoint, 1) if u else u
+    next_page.nstrain_next = nxt
+    _pagination._get_next_page = next_page
+
+
+def _client(key: Optional[str], endpoint: Optional[str] = None):
+    """The backup's Hugging Face client: huggingface.co (or the mirror ``endpoint``, run.json ``backup.endpoint``)
+    with ``key``, every request under a timeout."""
     from huggingface_hub import HfApi
     hub_timeouts()
-    return HfApi(endpoint=ENDPOINT, token=key)
+    if endpoint and endpoint.rstrip("/") != ENDPOINT:
+        _mirror(endpoint.rstrip("/"))
+    return HfApi(endpoint=(endpoint or ENDPOINT).rstrip("/"), token=key)
 
 
-def hub(token_file: Optional[str]):
-    return _client(token(token_file))
+def hub(token_file: Optional[str], endpoint: Optional[str] = None):
+    return _client(token(token_file), endpoint)
 
 
-def account(key: str) -> str:
+def account(key: str, endpoint: Optional[str] = None) -> str:
     """The Hugging Face account of ``key`` (the key checked)."""
     try:
-        return _client(key).whoami()["name"]
+        return _client(key, endpoint).whoami()["name"]
     except Exception as e:
         raise RuntimeError(f"--hf-key: Hugging Face does not take the key ({type(e).__name__}: "
                            f"{str(e).replace(key, '***')[:300]})") from None
@@ -136,9 +158,9 @@ def enable(run, key: str, owner: Optional[str] = None) -> C.RunConfig:
         raise ValueError("--hf-key: no key given")
     cfg = C.load(run)
     if cfg.backup is not None:
-        repo, private = cfg.backup.repo, cfg.backup.private
+        repo, private, endpoint = cfg.backup.repo, cfg.backup.private, cfg.backup.endpoint
     else:
-        repo, private = f"{owner or account(key)}/{repo_name(cfg.name)}", False
+        repo, private, endpoint = f"{owner or account(key)}/{repo_name(cfg.name)}", False, None
     d = cfg.run_dir / DIR
     d.mkdir(exist_ok=True)
     tmp = d / (KEY_FILE + ".tmp")
@@ -150,7 +172,7 @@ def enable(run, key: str, owner: Optional[str] = None) -> C.RunConfig:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, d / KEY_FILE)
-    new = C.Backup(repo=repo, token_file=str(d / KEY_FILE), private=private)
+    new = C.Backup(repo=repo, token_file=str(d / KEY_FILE), private=private, endpoint=endpoint)
     if cfg.backup != new:                                            # (a restored line's run.json stays as it was)
         cfg.backup = new
         C.save(cfg)
@@ -440,8 +462,8 @@ def _check_owner(cfg: C.RunConfig, revision: str, remote: dict, stage: Path) -> 
                                "(backup.repo)")
         return
     from huggingface_hub import hf_hub_download
-    p = hf_hub_download(repo, "BACKUP.json", revision=revision, local_dir=stage / "remote", endpoint=ENDPOINT,
-                        token=token(cfg.backup.token_file))
+    p = hf_hub_download(repo, "BACKUP.json", revision=revision, local_dir=stage / "remote",
+                        endpoint=(cfg.backup.endpoint or ENDPOINT).rstrip("/"), token=token(cfg.backup.token_file))
     old = json.loads(Path(p).read_text())
     if old.get("line") != cfg.name or old.get("run_dir") != str(cfg.run_dir):
         raise RuntimeError(f"{repo} holds the backup of the line {old.get('line')} ({old.get('run_dir')}): each line "
@@ -470,7 +492,7 @@ def upload(cfg: C.RunConfig, name: str, say=_say) -> dict:
     stage, t0 = d / "stage", time.time()
     try:
         files, meta, st, links = _stage(cfg, name, stage)
-        api = hub(b.token_file)
+        api = hub(b.token_file, b.endpoint)
         api.create_repo(b.repo, private=b.private, exist_ok=True)
         head = api.repo_info(b.repo).sha
         remote = _tree(api, b.repo, head)
@@ -531,7 +553,7 @@ def clean(cfg: C.RunConfig, api=None, say=_say) -> List[str]:
     more (the checkpoints it held before): the repository keeps one copy.  Marks the record clean; returns the names
     of the files deleted."""
     b, rec = cfg.backup, record(cfg)
-    api = api or hub(b.token_file)
+    api = api or hub(b.token_file, b.endpoint)
     api.super_squash_history(b.repo, commit_message=f"{cfg.name}: {rec['checkpoint']}, "
                                                     f"{rec['tokens'] / 1e9:.2f}B tokens")
     head = api.repo_info(b.repo).sha

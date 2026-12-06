@@ -50,9 +50,11 @@ produces lives next to it (checkpoints/, run.log, heartbeat, tracker_run.json, s
                                               # given when the first run creates the project
      "backup": {"repo": "<account>/<name>",   # set by --hf-key KEY (nstrain new / run): the Hugging Face repository
                 "token_file": null,           # that holds what a resume needs, overwritten at every validation
-                "private": false}             # (nstrain.backup); token_file: the file with the key (null: the host's
-                                              # login); private: the visibility given when the first upload creates
-                                              # the repository; null: no backup
+                "private": false,             # (nstrain.backup); token_file: the file with the key (null: the host's
+                "endpoint": null}             # login); private: the visibility given when the first upload creates
+                                              # the repository; endpoint: null = huggingface.co, or a mirror that
+                                              # forwards the requests with the key (https://hf-mirror.com);
+                                              # null: no backup
     }
 
 Every key is checked (unknown keys are errors, also nested ones); the sections that only steer the process
@@ -166,6 +168,8 @@ class Backup:
     repo: str                       # "<account>/<name>": one line's repository (nstrain.backup)
     token_file: Optional[str] = None    # a file holding a token that may write it; null: the host's login
     private: bool = False           # the visibility given when the first upload creates the repository
+    endpoint: Optional[str] = None  # the Hub's API host: null = huggingface.co; or a mirror that forwards every
+    #                                 request with the key (https://hf-mirror.com, where huggingface.co is not reached)
 
 
 @dataclass
