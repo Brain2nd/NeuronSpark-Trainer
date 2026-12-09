@@ -29,6 +29,21 @@ parameters' moving average is validated too (``_validate_ema``: every source's r
 long row per source); nothing else is computed in the training step.  The metric set is versioned (run.json
 ``metrics``, nstrain.probes.METRICS_VERSION): a trainer computing another set does not start.
 
+The rows are stretches of documents in the data line's frame (``[bos] document eos``, nstrain.data.frame; the frame is
+the line's, read from its state, and every checkpoint records it).  Every token of a row is a target of the training
+loss -- in a frame with a start token the start tokens too, each predicted from the end token before it.  The update's
+row reports the loss terms (``train/loss``, ``train/ce``, ``train/aux``) over the targets that are a document's tokens
+or its end token, the same targets in every frame (with a start token: the step's kept terms, nstrain.engine
+``exclude``; the loss the step minimises also counts the start-token targets).  The held-out losses
+(``val_<L>/<source>``, ``/mix``, ``/mean``, the long rows' and the moving average's) are means over the targets that
+are a document's tokens or its end token, the same targets in every frame.  (The targets are told by their id: a start
+token a document's text writes is left out with the others in a frame with a start token.)  With a start token the
+main validation's ``val_<L>/all/...`` (the long rows and the moving average have none) are the same means over every
+target (the training loss's own), and the start-token targets have their own reading (``val_<L>/docpos/start``).
+``data/cycle`` is the whole's cycle: the line's own plus the cycles of the lines it was forked from
+(nstrain.data.work.Work.cycles_before), so a branch's rows count on from its parent's; ``nstrain stop
+--at-cycle-end``, ``nstrain status`` and the checkpoints count the line's own.
+
 Starts: a fresh line writes a kept checkpoint of its launch state (update 0) before its first update; a branch
 (``fork_from``) starts from the parent's kept cycle-end checkpoint, forked at that checkpoint's cycle (checked
 against the branch's data state), with the parent's model configuration and schedule up to the fork; a continued
@@ -77,7 +92,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -86,10 +101,12 @@ from nstrain import exits
 from nstrain import model as M
 from nstrain import replicas
 from nstrain import schedule as sched
-from nstrain.checks import preflight, start_problems
+from nstrain.checks import CONTINUED, preflight, start_problems
 from nstrain.ckpt import Checkpoints, run_of, snapshot
+from nstrain.data import frame as F
 from nstrain.data.batches import Line, Prefetch, val_rows
 from nstrain.data.stream import ORDER_FORMAT
+from nstrain.data.work import Work, _write_atomic
 from nstrain.engine import StepEngine
 from nstrain.flat_adamw import FlatAdamW
 from nstrain.gpu import (CAPTURE_SLACK_GIB, GpuBusy, GpuCheckFailed, beside_limit_gib, cap_memory, fits_beside,
@@ -98,7 +115,7 @@ from nstrain.gpu import (CAPTURE_SLACK_GIB, GpuBusy, GpuCheckFailed, beside_limi
 from nstrain.probes import (METRICS_VERSION, DocPosition, dendritic_line, dendritic_metrics, hippocampal_line,
                             hippocampal_metrics, optimizer_metrics)
 from nstrain.proc import honor_stop
-from nstrain.tracker import RunRecord, Tracker
+from nstrain.tracker import ContinuationRefused, RunRecord, Tracker
 from neuronspark.utils.probe import DendriticProbe, HippocampalProbe, probing
 
 
@@ -213,9 +230,13 @@ class Trainer:
         self.model_cfg = c.model
         self.probe_len = M.longest_context(c.model)                  # the long-row probe's length (_probe_long)
         self.ckpts = Checkpoints(c.ckpt_dir, keep_last=c.checkpoints.keep_last)
-        self.line = Line(c.data_work, c.tokens_per_update, seed=c.data_seed)
         self.data_state = json.loads((Path(c.data_work) / "state.json").read_text())
-        self.eos_id = int(self.data_state["eos_id"])                 # ends every document of the rows (the probes)
+        self.frame = F.check(self.data_state["frame"])               # of every document of the rows
+        self.eos_id = int(self.frame["eos_id"])                      # ends every document of the rows (the probes)
+        self.bos_id = self.frame["bos_id"]                           # starts every one, or None (the probes, the
+                                                                     # loss terms logged: the module documentation)
+        self.cycles_before = Work.cycles_before(self.data_state)     # the cycles of the lines it was forked from
+        self.line = Line(c.data_work, c.tokens_per_update, seed=c.data_seed, frame=self.frame)
         self.code = code_versions(self.data_state["tokenizer_sha256"])
         latest = self.ckpts.recover(self.root)
         self.rollback = self._rollback_marker(latest)
@@ -372,16 +393,18 @@ class Trainer:
                                 "`nstrain rollback`")
         return m
 
-    def _resend(self) -> None:
+    def _resend(self, rows: Optional[dict] = None) -> list:
         """Rows of updates up to this checkpoint that the SwanLab server never received (a crash before the client
-        delivered them) are logged again from the rows the checkpoints carry."""
-        rows = {}
-        for d in self.ckpts.complete():
-            if int(d.name[1:]) <= self.update:
-                for step, row in json.loads((d / "trainer.json").read_text()).get("rows", []):
-                    rows[int(step)] = row
+        delivered them) are logged again from the rows the checkpoints carry (``rows``, {update: row}: those given
+        instead, a continuation's fork checkpoint's).  Returns the updates sent."""
+        if rows is None:
+            rows = {}
+            for d in self.ckpts.complete():
+                if int(d.name[1:]) <= self.update:
+                    for step, row in json.loads((d / "trainer.json").read_text()).get("rows", []):
+                        rows[int(step)] = row
         if not rows:
-            return
+            return []
         have = self.wb.steps_from(self.run_id, min(rows))
         top = max(have) if have else min(rows) - 1
         late = [k for k in sorted(rows) if k not in have and k > top]
@@ -393,6 +416,7 @@ class Trainer:
         if holes:
             print(f"warning: the SwanLab run lacks updates {holes[:20]} below its last one ({top}); they cannot be "
                   "sent again", flush=True)
+        return late
 
     def _next_update(self, at: int):
         """The next update (of cycle ``at`` or later); None at the end of the line or when a stop is requested while
@@ -417,8 +441,10 @@ class Trainer:
         point completes the same run.  A rollback marker makes a new run (once: a restart finds the rollback's run in
         the record and continues it)."""
         rec = self.rec.load()
+        if rec is not None and not rec["ready"] and rec["kind"] == "continue":   # a continuation cut short
+            return self._continue_run(meta, rec)
         if rec is not None and not rec["ready"]:                     # a creation / backfill cut short: finish it
-            self.wb.create(rec["run_id"], self._run_config(rec["kind"], rec["source"], rec["source_step"]))
+            self.wb.create(rec["run_id"], self._run_config(rec))
             if rec["source"] is not None:
                 self.wb.backfill(rec["source"], rec["source_step"])
                 self.wb.confirm(rec["run_id"], rec["source_step"])
@@ -433,12 +459,15 @@ class Trainer:
                     self.wb.finish()
                 rec = {"run_id": self._new_run("rollback", m["source_run"], int(m["to"]))}
             (self.root / "rollback.json").unlink()
+            rec = self.rec.load()
             print(f"rollback to update {m['to']}: SwanLab run {rec['run_id']} (supersedes {m['source_run']})",
                   flush=True)
             if self.wb.run is None:
-                self.wb.resume(rec["run_id"], self.update)
+                self.wb.resume(rec["run_id"], self.update, self._run_config(rec))
             return rec["run_id"]
         if rec is None:
+            if forking and self.cfg.continue_parent:                 # a continuation: the parent's run goes on
+                return self._continue_run(meta, None)
             if forking:                                              # a branch: the parent's checkpoint
                 return self._new_run("branch", run_of(meta), self.update)
             if meta is not None and run_of(meta):                    # a line checkpointed before the record existed
@@ -447,13 +476,68 @@ class Trainer:
             else:
                 return self._new_run("start", None, None)
         if self.wb.run is None:
-            self.wb.resume(rec["run_id"], self.update)
+            self.wb.resume(rec["run_id"], self.update, self._run_config(rec))
         return rec["run_id"]
+
+    def _continue_run(self, meta, rec) -> str:
+        """A branch that continues its parent's SwanLab run (``continue_parent``; nstrain.tracker): recorded
+        before the server is touched (``kind`` continue, the parent's run and the fork update, the ``continues``
+        entry of the run's config), the run resumed after the fork update (refused when the server holds a later
+        update), the fork checkpoint's rows the server never received sent again and confirmed on the server, then
+        marked ready -- before the line's own first row, so a restart at any point completes the same continuation."""
+        if rec is None:
+            if not run_of(meta):
+                raise NeedsOperator(f"continue_parent: the fork checkpoint {self.cfg.fork_from} names no "
+                                    "SwanLab run to continue")
+            parent = dict(meta["run"], run_dir=meta["run_dir"], model_config=meta["model_config"], code=meta["code"])
+            rec = self.rec.save({"run_id": run_of(meta), "kind": "continue", "source": run_of(meta),
+                                 "source_step": int(meta["update"]), "ready": False,
+                                 "continues": {"line": meta["line"], "run_dir": meta["run_dir"],
+                                               "update": int(meta["update"]), "tokens": int(meta["tokens"]),
+                                               "frame": (meta.get("migration") or {}).get("from_frame",
+                                                                                          meta.get("frame")),
+                                               "config": parent}})                # (the parent's frame)
+        if int(rec["source_step"]) != self.update or rec["run_id"] != run_of(meta):
+            raise NeedsOperator(f"{self.rec.path}: a continuation of run {rec['run_id']} after update "
+                                f"{rec['source_step']}, the fork checkpoint is update {self.update} of run "
+                                f"{run_of(meta)}")
+        try:
+            self.wb.continue_run(rec["run_id"], self.update, self._run_config(rec))
+        except ContinuationRefused as e:
+            raise NeedsOperator(f"continue_parent: {e}") from None
+        self.run_id = rec["run_id"]
+        rows = {int(k): r for k, r in meta.get("rows", [])}         # the fork checkpoint's rows and those of the
+        src = Path((meta.get("migration") or {}).get("source") or self.cfg.fork_from)   # parent's other complete
+        if src.parent.is_dir():                                      # checkpoints up to it, as the parent's own
+            for d in Checkpoints(str(src.parent)).complete():        # resume would send them (_resend)
+                if int(d.name[1:]) <= self.update:
+                    for step, row in json.loads((d / "trainer.json").read_text()).get("rows", []):
+                        rows.setdefault(int(step), row)
+        sent = self._resend(rows)
+        if sent:
+            self.wb.confirm(rec["run_id"], max(sent), steps=sent)
+        self._mark_continued(rec)
+        self.rec.save(dict(rec, ready=True))
+        print(f"SwanLab run {rec['run_id']}: continued after update {self.update} (the parent line "
+              f"{rec['continues']['line']})", flush=True)
+        return rec["run_id"]
+
+    def _mark_continued(self, rec) -> None:
+        """CONTINUED.json in the parent's run directory (nstrain.checks.CONTINUED): its start checks refuse it from now
+        on, its SwanLab run and backup repository being this line's."""
+        par = Path(rec["continues"]["run_dir"])
+        if not par.is_dir():
+            print(f"continue_parent: the parent's run directory {par} is not on this machine: nothing marks the parent "
+                  "continued there (a start of it would log into this line's SwanLab run)", flush=True)
+            return
+        _write_atomic(par / CONTINUED, json.dumps({"line": self.cfg.name, "run_dir": str(self.cfg.run_dir),
+                                                   "update": int(rec["source_step"]), "run_id": rec["run_id"]},
+                                                  indent=1))
 
     def _new_run(self, kind: str, source, step) -> str:
         rid = self.wb.new_id()
         rec = self.rec.save({"run_id": rid, "kind": kind, "source": source, "source_step": step, "ready": False})
-        self.wb.create(rid, self._run_config(kind, source, step))
+        self.wb.create(rid, self._run_config(rec))
         if source is not None:
             self.wb.backfill(source, step)
             self.wb.confirm(rid, step)                               # on the server before the line's own rows
@@ -463,8 +547,12 @@ class Trainer:
         return rid
 
     @staticmethod
-    def _run_config(kind: str, source, step) -> dict:
-        """The config entries of a run's origin."""
+    def _run_config(rec: dict) -> dict:
+        """The config entries of a run's origin (its record, tracker_run.json), given at its creation and every
+        resume."""
+        kind, source, step = rec.get("kind"), rec.get("source"), rec.get("source_step")
+        if kind == "continue":
+            return {"continues": rec["continues"]}
         return {"rollback": {"rollback_of": source, "rollback_step": step},
                 "branch": {"parent_run": source, "parent_step": step}}.get(kind, {})
 
@@ -542,11 +630,11 @@ class Trainer:
             except ValueError as e:
                 raise NeedsOperator(str(e)) from None
             self.replicas.sync(self.model, self.opt)
-            self.replicas.engine(L, accum)
+            self.replicas.engine(L, accum, self.bos_id)
             rep = self.replicas.rep
         self.engine = StepEngine(self.model, self.opt, s.micro_rows, L, accum, c.optimizer.grad_clip,
                                  arena=self.arena, before_capture=lambda: self._warm_validation(L), data_parallel=rep,
-                                 after_attach=None if rep is None else self._hold_all)
+                                 after_attach=None if rep is None else self._hold_all, exclude=self.bos_id)
         print(f"engine {'' if rep is None else f'{rep.world} GPUs x '}{accum} x {s.micro_rows} x {L}"
               f"{' (beside other processes)' if self.shared else ''} captured "
               f"in {time.time() - t0:.0f} s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB", flush=True)
@@ -623,6 +711,7 @@ class Trainer:
                 "data": {"work": c.data_work, "cycle": cycle, "sample": sample, "manifest_sha256": sha,
                          "seed": c.data_seed, "order": ORDER_FORMAT, "order_digest": order},
                 "shape": shape, "run": c.to_dict(), "model_config": self.model_cfg, "code": self.code,
+                "frame": self.frame,
                 "gpus": 1 if self.replicas is None else self.replicas.world,
                 "tracker_run": run_id, "time": time.time()}
         self.ckpts.save(self.update, ms, os_, meta, keep=keep, background=background)
@@ -661,8 +750,14 @@ class Trainer:
         micro_rows: the same rows whatever the reserve (a shared shape is re-tuned with it)."""
         if L not in self.val:
             self.val[L] = val_rows(self.cfg.val_work, L, self.cfg.validation.rows,
-                                   self.cfg.length(L, False).micro_rows if unit is None else unit)
+                                   self.cfg.length(L, False).micro_rows if unit is None else unit, frame=self.frame)
         return self.val[L]
+
+    def _text_ce(self, per: torch.Tensor, targets: torch.Tensor) -> Tuple[float, float]:
+        """In a frame with a start token: (sum, count) of the per-token cross entropy ``per`` over the targets that
+        are not a start token (a document's tokens and its end token: the targets of a held-out loss)."""
+        text = targets != self.frame["bos_id"]
+        return float((per.double() * text).sum()), float(text.sum())
 
     def _val_batch(self, L: int) -> int:
         """Validation micro-batch rows: the training shape's micro_rows when it divides L's own (the strata's row
@@ -677,7 +772,8 @@ class Trainer:
         mb = self._val_batch(L)
         for strata in self._val_rows(L).values():
             for _, _, arr in strata:
-                probe, hprobe = DendriticProbe(self.eos_id), HippocampalProbe(self.eos_id, L)
+                probe = DendriticProbe(self.eos_id, bos_id=self.bos_id)
+                hprobe = HippocampalProbe(self.eos_id, L, bos_id=self.bos_id)
                 with self.arena.use(), probing(self.model, probe, hprobe):
                     w = torch.from_numpy(arr[:mb]).to(self.dev)
                     probe.row(w[:, :-1])
@@ -699,7 +795,8 @@ class Trainer:
         if P % seg:
             raise RuntimeError(f"long probe: the length {P} is not a multiple of the training length {seg}")
         arr = next(iter(self._val_rows(P, unit=1).values()))[0][2]
-        probe, hprobe = DendriticProbe(self.eos_id, horizon=P, segments=P // seg), HippocampalProbe(self.eos_id, seg)
+        probe = DendriticProbe(self.eos_id, horizon=P, segments=P // seg, bos_id=self.bos_id)
+        hprobe = HippocampalProbe(self.eos_id, seg, bos_id=self.bos_id)
         with self.arena.use(), probing(self.model, probe, hprobe):
             w = torch.from_numpy(arr[:1]).to(self.dev)
             probe.row(w[:, :-1])
@@ -743,39 +840,60 @@ class Trainer:
     def _validate(self, L: int, recipe: dict) -> dict:
         """The held-out loss of every source at length L (``val_<L>/<source>``: its strata's losses weighted by their
         shares of the source), and over the sources of the update's recipe ``recipe`` ({source: weight}): weighted
-        by the recipe (``val_<L>/mix``, the held-out estimate of the training loss) and unweighted (``.../mean``).
-        The dendritic neuron layers are probed on the same rows (``val_<L>/dendritic/...``, nstrain.probes)."""
+        by the recipe (``val_<L>/mix``) and unweighted (``.../mean``).  In a frame with a start token these are over
+        the targets that are a document's tokens or its end token, and ``val_<L>/all/<source>``, ``/all/mix``,
+        ``/all/mean`` are the same over every target (the held-out estimate of the training loss); in a frame
+        without one every target is such a target.  The dendritic neuron layers are probed on the same rows
+        (``val_<L>/dendritic/...``, nstrain.probes)."""
         key = f"val_{L}"
-        out, got = {}, {}
+        out, got, every = {}, {}, {}
+        bos = self.frame["bos_id"]
         mb = self._val_batch(L)
-        probe = DendriticProbe(self.eos_id)
-        hprobe = HippocampalProbe(self.eos_id, L, attn_stride=ATTN_STRIDE_ROWS)
-        docpos = DocPosition(self.eos_id, L)
+        probe = DendriticProbe(self.eos_id, bos_id=self.bos_id)
+        hprobe = HippocampalProbe(self.eos_id, L, attn_stride=ATTN_STRIDE_ROWS, bos_id=self.bos_id)
+        docpos = DocPosition(self.frame, L)
         with probing(self.model, probe, hprobe):
             for name, strata in self._val_rows(L).items():
                 self._beat(f"validation {name}")
-                acc = tot = 0.0
+                acc = acc_all = tot = kept = 0.0
                 for _, share, arr in strata:
-                    s = 0.0
+                    s = t_sum = t_n = 0.0
                     with self.arena.use():                           # (in the arena: memory the trainer holds)
                         for i in range(0, arr.shape[0], mb):
                             w = torch.from_numpy(arr[i:i + mb]).to(self.dev)
-                            x = w[:, :-1].contiguous()
+                            x, y = w[:, :-1].contiguous(), w[:, 1:].contiguous()
                             probe.row(x)
                             hprobe.row(x)
-                            per = self.model.per_token_ce(x, w[:, 1:].contiguous())
+                            per = self.model.per_token_ce(x, y)
                             s += float(per.mean())
-                            docpos.add(name, x, per)
-                            del w, x, per
-                    acc += share * s / (arr.shape[0] // mb)
+                            if bos is not None:
+                                a, b = self._text_ce(per, y)
+                                t_sum, t_n = t_sum + a, t_n + b
+                            docpos.add(name, x, y, per)
+                            del w, x, y, per
+                    all_targets = s / (arr.shape[0] // mb)
+                    if bos is None:
+                        acc += share * all_targets
+                    elif t_n:                                        # (a stratum without such a target is left out)
+                        acc += share * (t_sum / t_n)
+                        kept += share
+                    acc_all += share * all_targets
                     tot += share
-                got[name] = out[f"{key}/{name}"] = acc / tot
+                if bos is not None and not kept:
+                    raise RuntimeError(f"validation: the held-out rows of {name} at length {L} hold no target but "
+                                       "start tokens")
+                got[name] = out[f"{key}/{name}"] = acc / (tot if bos is None else kept)
+                if bos is not None:
+                    every[name] = out[f"{key}/all/{name}"] = acc_all / tot
         mine = {n: float(w) for n, w in recipe.items() if w > 0}
         missing = sorted(n for n in mine if n not in got)
         if missing:
             raise RuntimeError(f"validation: no held-out rows of the recipe's sources {missing} at length {L}")
         out[f"{key}/mix"] = sum(got[n] * w for n, w in mine.items()) / sum(mine.values())
         out[f"{key}/mean"] = sum(got[n] for n in mine) / len(mine)
+        if bos is not None:
+            out[f"{key}/all/mix"] = sum(every[n] * w for n, w in mine.items()) / sum(mine.values())
+            out[f"{key}/all/mean"] = sum(every[n] for n in mine) / len(mine)
         out.update(docpos.metrics(key, mine))
         out.update(dendritic_metrics(key, probe))
         out.update(hippocampal_metrics(key, hprobe))
@@ -785,9 +903,10 @@ class Trainer:
     def _validate_ema(self, L: int, recipe: dict) -> dict:
         """The held-out loss of the parameters' moving average (the average swapped into the parameters for the
         forwards, then back): every source at length L on all its rows (``ema/val_<L>/<source>``, ``/mix``,
-        ``/mean`` as ``_validate``, no probes) and, when the model's longest context exceeds L, one long row per
-        source (the first row of its largest stratum; ``ema/val_<P>/...``)."""
+        ``/mean`` as ``_validate``, over the same targets, no probes) and, when the model's longest context exceeds L,
+        one long row per source (the first row of its largest stratum; ``ema/val_<P>/...``)."""
         out = {}
+        bos = self.frame["bos_id"]
         self._beat("validation of the moving average")
         self._swap_ema()
         try:
@@ -797,18 +916,30 @@ class Trainer:
             for P, mb, one in lengths:
                 key, got = f"ema/val_{P}", {}
                 for name, strata in self._val_rows(P, unit=1 if one else None).items():
-                    acc = tot = 0.0
+                    acc = tot = kept = 0.0
                     for _, share, arr in (sorted(strata, key=lambda t: -t[1])[:1] if one else strata):
                         n_rows = 1 if one else arr.shape[0]
-                        s = 0.0
+                        s = t_sum = t_n = 0.0
                         with self.arena.use():
                             for i in range(0, n_rows, mb):
                                 w = torch.from_numpy(arr[i:i + mb]).to(self.dev)
-                                s += float(self.model.loss(w[:, :-1].contiguous(), w[:, 1:].contiguous()).ce)
-                                del w
-                        acc += share * s / max(1, n_rows // mb)
+                                x, y = w[:, :-1].contiguous(), w[:, 1:].contiguous()
+                                if bos is None:
+                                    s += float(self.model.loss(x, y).ce)
+                                else:                                # (the loss's own per-token values)
+                                    a, b = self._text_ce(self.model.per_token_ce(x, y), y)
+                                    t_sum, t_n = t_sum + a, t_n + b
+                                del w, x, y
+                        if bos is None:
+                            acc += share * (s / max(1, n_rows // mb))
+                        elif t_n:                                    # (a stratum without such a target: left out)
+                            acc += share * (t_sum / t_n)
+                            kept += share
                         tot += share
-                    got[name] = out[f"{key}/{name}"] = acc / tot
+                    if bos is not None and not kept:
+                        raise RuntimeError(f"validation of the moving average: the held-out rows of {name} at length "
+                                           f"{P} hold no target but start tokens")
+                    got[name] = out[f"{key}/{name}"] = acc / (tot if bos is None else kept)
                 mine = {n: float(w) for n, w in recipe.items() if w > 0}
                 out[f"{key}/mix"] = sum(got[n] * w for n, w in mine.items()) / sum(mine.values())
                 out[f"{key}/mean"] = sum(got[n] for n in mine) / len(mine)
@@ -828,38 +959,61 @@ class Trainer:
     @torch.no_grad()
     def _probe_long(self, seg: int, recipe: dict) -> dict:
         """The long-row probe: every source's held-out rows of the model's longest context ``self.probe_len``
-        (``val_<P>/<source>``, ``/mix``, ``/mean`` as ``_validate``, from the per-token cross entropy, one row at a
-        time), the loss by position in segments of ``seg`` tokens (the training length): ``val_<P>/pos/seg<k>``
-        weighted by the recipe and ``.../last_over_first``; the dendritic probe over the long rows, with the firing
-        rate by segment (``val_<P>/dendritic/...``, nstrain.probes)."""
+        (``val_<P>/<source>``, ``/mix``, ``/mean`` as ``_validate``, over the same targets, from the per-token cross
+        entropy, one row at a time), the loss by position in segments of ``seg`` tokens (the training length):
+        ``val_<P>/pos/seg<k>`` weighted by the recipe and ``.../last_over_first``; the dendritic probe over the long
+        rows, with the firing rate by segment (``val_<P>/dendritic/...``, nstrain.probes)."""
         P, key = self.probe_len, f"val_{self.probe_len}"
         if P % seg:
             raise RuntimeError(f"long probe: the length {P} is not a multiple of the training length {seg}")
         n_seg = P // seg
-        probe = DendriticProbe(self.eos_id, horizon=P, segments=n_seg)
-        hprobe = HippocampalProbe(self.eos_id, seg, attn_stride=ATTN_STRIDE_LONG)
-        docpos = DocPosition(self.eos_id, P)
+        probe = DendriticProbe(self.eos_id, horizon=P, segments=n_seg, bos_id=self.bos_id)
+        hprobe = HippocampalProbe(self.eos_id, seg, attn_stride=ATTN_STRIDE_LONG, bos_id=self.bos_id)
+        docpos = DocPosition(self.frame, P)
         out, got, pos = {}, {}, {}
+        bos = self.frame["bos_id"]
         with probing(self.model, probe, hprobe):
             for name, strata in self._val_rows(P, unit=1).items():
                 self._beat(f"long probe {name}")
-                acc, tot = torch.zeros(n_seg, dtype=torch.float64), 0.0
-                for _, share, arr in strata:
+                acc, whole, tot = torch.zeros(n_seg, dtype=torch.float64), 0.0, 0.0
+                w_seg, w_row = torch.zeros(n_seg, dtype=torch.float64), 0.0   # (with a start token) the shares of
+                for _, share, arr in strata:                                  # the strata with targets counted
                     s = torch.zeros(n_seg, dtype=torch.float64)
+                    n = torch.zeros(n_seg, dtype=torch.float64)      # (with a start token) the targets counted
                     with self.arena.use():                           # (in the arena: memory the trainer holds)
                         for i in range(arr.shape[0]):
                             w = torch.from_numpy(arr[i:i + 1]).to(self.dev)
-                            x = w[:, :-1].contiguous()
+                            x, y = w[:, :-1].contiguous(), w[:, 1:].contiguous()
                             probe.row(x)
                             hprobe.row(x)
-                            per = self.model.per_token_ce(x, w[:, 1:].contiguous())
-                            s += per.view(n_seg, seg).mean(dim=1).double().cpu()
-                            docpos.add(name, x, per)
-                            del w, x, per
-                    acc += share * s / arr.shape[0]
+                            per = self.model.per_token_ce(x, y)
+                            if bos is None:
+                                s += per.view(n_seg, seg).mean(dim=1).double().cpu()
+                            else:                                    # the targets but the start tokens
+                                text = (y != bos).view(n_seg, seg)
+                                s += (per.view(n_seg, seg).double() * text).sum(dim=1).cpu()
+                                n += text.sum(dim=1).double().cpu()
+                            docpos.add(name, x, y, per)
+                            del w, x, y, per
+                    if bos is None:
+                        acc += share * s / arr.shape[0]
+                    else:                                            # a segment's and the rows' means over them (a
+                        has = n > 0                                  # segment without such a target is left out)
+                        acc[has] += share * s[has] / n[has]
+                        w_seg[has] += share
+                        if float(n.sum()):
+                            whole += share * float(s.sum() / n.sum())
+                            w_row += share
                     tot += share
-                pos[name] = acc / tot                                # (n_seg,) the source's loss by segment
-                got[name] = out[f"{key}/{name}"] = float(pos[name].mean())
+                if bos is None:
+                    pos[name] = acc / tot                            # (n_seg,) the source's loss by segment
+                    got[name] = out[f"{key}/{name}"] = float(pos[name].mean())
+                else:
+                    if not bool((w_seg > 0).all()):
+                        raise RuntimeError(f"long probe: a segment of the held-out rows of {name} at length {P} "
+                                           "holds no target but start tokens")
+                    pos[name] = acc / w_seg
+                    got[name] = out[f"{key}/{name}"] = whole / w_row
         mine = {n: float(w) for n, w in recipe.items() if w > 0}
         missing = sorted(n for n in mine if n not in got)
         if missing:
@@ -1006,12 +1160,15 @@ class Trainer:
             eng = None                                               # (no reference left on the engine: a switch of
             last_u = u                                               # mode below frees it with the arena)
             now = time.time()
-            row = {"tokens": self.tokens, "train/loss": metrics["loss"], "train/ce": metrics["ce"],
-                   "train/aux": metrics["aux"], "train/grad_norm": metrics["grad_norm"], "train/lr": lr,
+            kept = "" if self.bos_id is None else "_kept"               # (the same targets in every frame: the
+            row = {"tokens": self.tokens, "train/loss": metrics["loss" + kept],   # module documentation)
+                   "train/ce": metrics["ce" + kept], "train/aux": metrics["aux" + kept],
+                   "train/grad_norm": metrics["grad_norm"], "train/lr": lr,
                    "train/weight_decay": c.optimizer.weight_decay * wd_scale, "train/batch_tokens": u.inputs.numel(),
                    **{f"train/grad_norm/{g}": v for g, v in metrics["grad_norms"].items()},
                    **{f"train/grad_norm/{b}": v for b, v in metrics["grad_norm_buckets"].items()},
-                   "train/seq_len": u.seq_len, "train/skipped": self.skipped, "data/cycle": u.cycle,
+                   "train/seq_len": u.seq_len, "train/skipped": self.skipped,
+                   "data/cycle": self.cycles_before + u.cycle,
                    "data/sample": u.next, "perf/update_s": now - last_t,
                    "perf/tok_per_s": u.inputs.numel() / max(now - last_t, 1e-9)}
             last_t = now

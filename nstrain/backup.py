@@ -34,12 +34,13 @@ preparer rebuilds it from its permanent manifest when the trainer needs it, as a
 
 Before a commit the checkpoint's files are checked against their blake2b (a damaged checkpoint never replaces the
 repository's), after it every file the repository holds against the upload (sha256 of a stored file, git blob id of a
-small one).  A repository that holds another line's backup, or files no backup wrote, is refused: an upload replaces
-a repository's whole content.  The key goes to huggingface.co only (``ENDPOINT``; a download mirror set in
-``HF_ENDPOINT`` never sees it), unless run.json's ``backup.endpoint`` names a mirror that forwards the backup's
-requests with it (hf-mirror.com, on a host that does not reach huggingface.co: every call of an upload, a clean and
-the owner check works through it, a listing's next page asked of it, files sent by LFS); it is never printed and is
-written only to ``hf_key``.  Every request has a timeout
+small one).  A repository that holds another line's backup, or files no backup wrote, is refused: an upload replaces a
+repository's whole content.  A continuation (run.json ``continue_parent``: a branch that is its parent continued in
+another form) replaces its parent's backup: the line and run directory its fork checkpoint names.  The key goes to
+huggingface.co only (``ENDPOINT``; a download mirror set in ``HF_ENDPOINT`` never sees it), unless run.json's
+``backup.endpoint`` names a mirror that forwards the backup's requests with it (hf-mirror.com, on a host that does not
+reach huggingface.co: every call of an upload, a clean and the owner check works through it, a listing's next page
+asked of it, files sent by LFS); it is never printed and is written only to ``hf_key``.  Every request has a timeout
 (nstrain.data.hf.hub_timeouts): one that stalls fails the upload, which the supervisor starts again.
 
 ``nstrain restore REPO --hf-key KEY`` puts a line back on another host at the same absolute paths (the checkpoints and
@@ -465,9 +466,21 @@ def _check_owner(cfg: C.RunConfig, revision: str, remote: dict, stage: Path) -> 
     p = hf_hub_download(repo, "BACKUP.json", revision=revision, local_dir=stage / "remote",
                         endpoint=(cfg.backup.endpoint or ENDPOINT).rstrip("/"), token=token(cfg.backup.token_file))
     old = json.loads(Path(p).read_text())
-    if old.get("line") != cfg.name or old.get("run_dir") != str(cfg.run_dir):
-        raise RuntimeError(f"{repo} holds the backup of the line {old.get('line')} ({old.get('run_dir')}): each line "
-                           "needs its own repository (backup.repo)")
+    held = (old.get("line"), old.get("run_dir"))
+    if held == (cfg.name, str(cfg.run_dir)) or held == _continued(cfg):
+        return
+    raise RuntimeError(f"{repo} holds the backup of the line {old.get('line')} ({old.get('run_dir')}): each line "
+                       "needs its own repository (backup.repo)" + ("" if not cfg.continue_parent else
+                                                                    f"; this line continues {_continued(cfg)}"))
+
+
+def _continued(cfg: C.RunConfig) -> Optional[Tuple[str, str]]:
+    """The line and run directory a continuation (run.json ``continue_parent``) goes on from: those of its fork
+    checkpoint (trainer.json ``line``, ``run_dir``); None for any other line."""
+    if not cfg.continue_parent or cfg.fork_from is None:
+        return None
+    meta = json.loads((Path(cfg.fork_from) / "trainer.json").read_text())
+    return meta["line"], meta["run_dir"]
 
 
 def _versions() -> dict:

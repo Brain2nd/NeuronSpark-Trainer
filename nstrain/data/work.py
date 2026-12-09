@@ -2,8 +2,9 @@
 
 Work directory layout::
 
-    state.json                 tokenizer (+ sha256, library version), pinned dataset revisions, budget, cycle size,
-                               per-source and per-stratum cursors, calibration, the open files (pool), cycle status
+    state.json                 tokenizer (+ sha256, library version), the documents' frame (nstrain.data.frame),
+                               pinned dataset revisions, budget, cycle size, per-source and per-stratum cursors,
+                               calibration, the open files (pool), cycle status
     listings/*.json            file listings of the sources at their pinned revisions
     staging/<source>/<stream>/ downloads in flight (deleted after tokenization)
     cycles/cycle_NNNNN/        <source>/<file>.bin|.json token streams + manifest.json (the training input)
@@ -39,7 +40,12 @@ What a cycle holds of a source -- representative of the whole source, not of whi
 
 Lines: a work directory is one line -- the trunk (schedule ``stable`` from token 0, no total: extendable until the
 corpora are exhausted) or a branch forked from a trunk cycle with its own schedule and total (``fork``).  Schedules are
-append-only (``append``): an entry may only start at or after the end of the last prepared cycle.
+append-only (``append``): an entry may only start at or after the end of the last prepared cycle.  A line's schedule
+and cycles count the line's own tokens from 0; a manifest's ``start_token`` is the global count at the cycle's start --
+the tokens of the lines the line was forked from (``parent``: ``tokens``) plus its own cycles before it -- which is
+what a batch-size ramp is read at (nstrain.data.batches.plan): a branch continues its parent's ramp.  In the same way
+the line's cycle k is the whole's cycle ``cycles_before + k``, ``cycles_before`` the cycles of the lines it was forked
+from (``parent``: ``cycles``, :meth:`Work.cycles_before`; what the trainer logs as ``data/cycle``).
 
 Crash safety of ``prepare``: the files a cycle fetches are recorded in ``state.json`` (``inflight``) together with the
 advanced cursors, so a restarted ``prepare`` of the same cycle takes the same files (a finished stream is reused); the
@@ -49,7 +55,9 @@ the permanent copy after a crash between the commit and it.
 
 Determinism: every input is pinned -- dataset revisions (commit sha), the strata and the file order of each stratum
 (fixed shuffle per (source, stratum, epoch)), the document order inside each file
-(``doc_seed`` from the line's seed, source, path and epoch), the tokenizer file (sha256) and library version.  A
+(``doc_seed`` from the line's seed, source, path and epoch), the tokenizer file (sha256) and library version, the
+frame every document is written in (``frame``: read from the tokenizer's own files at ``init``, declared there only
+where those files leave it open: nstrain.data.frame).  A
 cycle's manifest lists, per source, pieces {bin, start, count, stratum} with their provenance (repo, path, revision,
 epoch, doc_seed, tokens, blake2b of the whole stream); ``rebuild`` re-creates a released cycle from its permanent
 manifest and checks every blake2b.
@@ -71,14 +79,19 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from nstrain.data import frame as F
 from nstrain.data import hf, mixture
 from nstrain.data.sources import SOURCES
-from nstrain.data.tokenize import TEXT, text_mode
+from nstrain.data.tokenize import TEXT
 
 PROV_KEYS = ("repo", "path", "revision", "epoch", "doc_seed", "tokens", "blake2b")
 ORDER = 2                        # the sample order a manifest is read in (nstrain.data.stream.ORDER_FORMAT)
-FORMAT = 4                       # state.json and manifest layout (strata, pool, document order, held-out documents,
-                                 # documents as plain text but a source's control markers: nstrain.data.tokenize)
+FORMAT = 5                       # state.json and manifest layout (strata, pool, document order, held-out documents,
+                                 # a document's text encoded as the tokenizer encodes it, every added token's string
+                                 # as that token: nstrain.data.tokenize.TEXT;
+                                 # every document in the line's frame, recorded with the state, every stream, open
+                                 # file, manifest and held-out index: nstrain.data.frame; a manifest's start_token
+                                 # counts the tokens of the lines the line was forked from)
 HOLDOUT_SALT = "nstrain-holdout-v1"   # with each source's share: the held-out documents of every line (tokenize.held)
 VAL_FILES = 16                   # files a stratum's held-out documents come from (at most)
 VAL_KEEP_TOKENS = 4 << 20        # held-out tokens kept per validation file (documents shuffled)
@@ -209,13 +222,25 @@ def _plan_files(total: int, room: List[int], weight: List[float], keep: int) -> 
     return out
 
 
-def _doc_end(bin_path: str, pos: int, limit: int, eos: int, reach: int = 1 << 16) -> int:
-    """The end (one past the EOS) of the document running at stream position ``pos - 1``, if it ends before
-    ``limit`` and within ``reach`` tokens; else ``pos`` (a cut inside a document)."""
+def _doc_end(bin_path: str, pos: int, limit: int, frame: dict, reach: int = 1 << 16) -> int:
+    """The end (one past its end token) of the document running at stream position ``pos - 1``, if it ends before
+    ``limit`` and within ``reach`` tokens; else ``pos`` (a cut inside a document).  A document ends at an end token
+    followed by the next document's start token or by the stream's end; an end token a document's text writes
+    (nstrain.data.tokenize) is followed by the text's next token, unless the text writes the two together ("</s><s>"
+    in HTML), where a cut is taken for a document's end too.  In a frame without a start token every end token counts.
+    A cut inside a document leaves its rest to the next take: every token is read once, in order, either way."""
     import numpy as np                                               # (not at import: the supervisor imports this)
+    eos, bos = frame["eos_id"], frame["bos_id"]
     mm = np.memmap(bin_path, dtype=np.uint32, mode="r")
+    n = int(mm.shape[0])
     a, b = max(pos - 1, 0), min(limit, pos - 1 + reach)
-    hit = np.nonzero(np.asarray(mm[a:b]) == eos)[0] if b > a else []
+    if b <= a:
+        return pos
+    x = np.asarray(mm[a:min(b + 1, n)])                              # (with the token after the last one)
+    hit = np.nonzero(x[:b - a] == eos)[0]
+    if bos is not None and len(hit):
+        nxt = hit + 1                                                # (past the stream's end only at its end)
+        hit = hit[(a + nxt >= n) | (x[np.minimum(nxt, len(x) - 1)] == bos)]
     return int(a + hit[0] + 1) if len(hit) else pos
 
 
@@ -253,9 +278,12 @@ class Work:
             return 0
         return int(prog.get("cycle", 0)) + (1 if prog.get("done") else 0)
 
-    def init(self, tokenizer_json: str, eos_id: int, cycle_tokens: float, total_tokens: Optional[float] = None,
+    def init(self, tokenizer_json: str, cycle_tokens: float, total_tokens: Optional[float] = None,
              schedule: Optional[List[dict]] = None, line: str = "trunk", open_files: int = 16,
-             pool_cycles: float = 4.0, seed: int = 2026, max_epochs: int = 1, max_strata: int = 16) -> dict:
+             pool_cycles: float = 4.0, seed: int = 2026, max_epochs: int = 1, max_strata: int = 16,
+             declared_frame: Optional[dict] = None) -> dict:
+        """A new line.  The frame of its documents is read from the tokenizer's own files (nstrain.data.frame.derive;
+        ``declared_frame``: the operator's statement of it, needed only where those files leave it open)."""
         import tokenizers
         self.root.mkdir(parents=True, exist_ok=True)
         if self.state_path.exists():
@@ -264,16 +292,34 @@ class Work:
         left = [n for n in ("cycles", "pool", "manifests", "val", "progress.json") if (self.root / n).exists()]
         if left:
             raise RuntimeError(f"{self.root} holds {left} of an earlier line; init a new line in an empty directory")
+        frame, frame_source = F.derive(tokenizer_json, declared_frame)
         repos = sorted({s.repo for s in SOURCES.values()})
         st = {"format": FORMAT, "line": line, "parent": None, "tokenizer": tokenizer_json,
               "tokenizer_sha256": _sha256(tokenizer_json), "tokenizers_version": tokenizers.__version__,
-              "eos_id": eos_id, "total_tokens": total_tokens, "cycle_tokens": cycle_tokens,
+              "frame": frame, "frame_source": frame_source,
+              "total_tokens": total_tokens, "cycle_tokens": cycle_tokens,
               "schedule": schedule or [mixture.entry("stable", 0)], "seed": seed, "open_files": open_files,
               "pool_cycles": pool_cycles, "max_epochs": max_epochs, "max_strata": max_strata,
               "revisions": {r: hf.pin(r) for r in repos},
               "cursor": {}, "bytes_per_token": {}, "pool": {}, "cycles": {}}
         self.save(st)
         return st
+
+    @staticmethod
+    def start_token(st: dict, k: int) -> float:
+        """The global token count at the start of the line's cycle k: the tokens of the lines it was forked from plus
+        its own cycles before k (a manifest's ``start_token``; see the module documentation)."""
+        return float((st.get("parent") or {}).get("tokens") or 0.0) + k * st["cycle_tokens"]
+
+    @staticmethod
+    def cycles_before(st: dict) -> int:
+        """The cycles of the lines the line was forked from: its cycle k is the whole's cycle ``cycles_before + k``.
+        A parent record names them (``cycles``); a record written before it did (a fork of a line that was not itself
+        forked) is its parent's cycles through the fork, ``cycle + 1``."""
+        p = st.get("parent")
+        if not p:
+            return 0
+        return int(p["cycles"]) if "cycles" in p else int(p["cycle"]) + 1
 
     def prepared_end(self, st: dict) -> float:
         done = [int(k) for k, v in st["cycles"].items() if v["status"] in ("prepared", "released")]
@@ -288,13 +334,16 @@ class Work:
             raise RuntimeError("entries must start after the last entry")
         e = mixture.entry(recipe, from_token)
 
-        def current(s: str) -> bool:                                 # held-out rows, of the source's text mode
-            idx = self.root / "val" / s / "index.json"
-            return idx.exists() and json.loads(idx.read_text()).get("text") == text_mode(SOURCES[s].control)
+        def current(s: str) -> bool:                                 # held-out rows, of the text mode and the
+            idx = self.root / "val" / s / "index.json"               # line's frame
+            if not idx.exists():
+                return False
+            index = json.loads(idx.read_text())
+            return index.get("text") == TEXT and F.same(index.get("frame"), st["frame"])
         held = [s for s in e["weights"] if not current(s)]
         if (self.root / "val").exists() and held:
             raise RuntimeError(f"recipe {recipe}: no held-out rows of {held} in {self.root / 'val'}, or of another "
-                               f"text mode (`nstrain data val --sources {' '.join(held)}` first: the trainer "
+                               f"text mode or frame (`nstrain data val --sources {' '.join(held)}` first: the trainer "
                                "validates every source of its recipe)")
         st["schedule"].append(e)
         self.save(st)
@@ -304,8 +353,10 @@ class Work:
         st = json.loads(self.state_path.read_text())
         if st.get("format") != FORMAT:
             raise RuntimeError(f"{self.state_path}: data line format {st.get('format', 1)}, this nstrain reads "
-                               f"format {FORMAT} (strata, open files, shuffled and held-out documents, documents "
-                               "encoded as plain text); prepare a new line")
+                               f"format {FORMAT} (strata, open files, shuffled and held-out documents, a "
+                               "document's text encoded as the tokenizer encodes it, every document in the line's "
+                               "frame: nstrain.data.frame); prepare a new line")
+        F.check(st["frame"])
         if _sha256(st["tokenizer"]) != st["tokenizer_sha256"]:
             raise RuntimeError("the tokenizer file changed since init")
         import tokenizers
@@ -425,7 +476,7 @@ class Work:
                 meta = None
             prov = {"path": f["path"], "revision": st["revisions"][SOURCES[s].repo], "epoch": f.get("epoch", 0),
                     "doc_seed": self.doc_seed(st, s, f), "holdout": self.holdout(s),
-                    "text": text_mode(SOURCES[s].control)}
+                    "text": TEXT, "frame": st["frame"]}
             b = Path(str(prefix) + ".bin")
             if (meta is not None and b.exists() and b.stat().st_size == 4 * meta.get("tokens", -1)
                     and all(meta.get(k) == v for k, v in prov.items())):
@@ -478,10 +529,10 @@ class Work:
                         prov = {"source": s, "repo": src.repo, "path": f["path"], "revision": st["revisions"][src.repo],
                                 "epoch": e}
                         job = {"path": str(local), "fields": list(src.fields or (src.field,)),
-                               "tokenizer_json": st["tokenizer"], "eos_id": st["eos_id"], "out_prefix": prefix,
+                               "tokenizer_json": st["tokenizer"], "frame": st["frame"], "out_prefix": prefix,
                                "provenance": prov, "doc_seed": self.doc_seed(st, s, f), "holdout": self.holdout(s),
                                "keep": "val" if e < 0 else "train", "max_tokens": VAL_KEEP_TOKENS if e < 0 else 0,
-                               "markers": list(src.markers), "control": list(src.control)}
+                               "markers": list(src.markers)}
                         t = tp.submit(tokenize, job, self.staging(s, f))
                         tokenizing.add(t)
                         running[t] = (s, f, out)
@@ -504,7 +555,7 @@ class Work:
     @staticmethod
     def _piece(meta: dict, start: int, count: int, stratum: str) -> dict:
         return dict({k: meta[k] for k in PROV_KEYS}, bin=meta["bin"], start=start, count=count, stratum=stratum,
-                    text=meta["text"])
+                    text=meta["text"], frame=meta["frame"])
 
     # ---------------------------------------------------------------- calibration / validation
     def calibrate(self, names: List[str], dl_workers: int = 8, tok_workers: int = 8, rayon: int = 8) -> Dict:
@@ -537,7 +588,8 @@ class Work:
         stratum's share of them, at least one, more (up to ``VAL_FILES``) until they hold the stratum's rows at
         ``max_len`` (``rows`` x its share and a margin of 8 rows) --, each file's shuffled and kept up to
         ``VAL_KEEP_TOKENS``; val/<source>/index.json (strata with their shares of the source's tokens, files,
-        revision, holdout, text mode) is written last; a source whose index is of this text mode is left as it is.
+        revision, holdout, text mode, frame) is written last; a source whose index is of this text mode and of the
+        line's frame is left as it is.
         A stratum's bytes per token not yet measured is estimated from its held-out documents (``bpt``)."""
         st = self.load()
         for d in (self.root / "val").glob("*") if (self.root / "val").exists() else []:
@@ -546,8 +598,10 @@ class Work:
         plan, got, held = {}, {}, {}
         for n in names:
             idx = self.root / "val" / n / "index.json"
-            if idx.exists() and json.loads(idx.read_text()).get("text") == text_mode(SOURCES[n].control):
-                continue                                             # (an index of another text mode is remade)
+            if idx.exists():                                         # (an index of another text mode or frame is
+                index = json.loads(idx.read_text())                  # remade)
+                if index.get("text") == TEXT and F.same(index.get("frame"), st["frame"]):
+                    continue
             by = self.strata(st, n)
             size = {t: float(sum(f["size"] for f in fs)) / self.bpt(st, n, t) for t, fs in by.items()}
             total = sum(size.values())
@@ -584,7 +638,7 @@ class Work:
                           "blake2b": m["blake2b"]} for f in held[(n, t)] for m in [got[(n, f["path"])]] if m["tokens"]]
                 items.append({"stratum": t, "share": size[t] / sum(size.values()), "files": files})
             index = {"source": n, "revision": st["revisions"][SOURCES[n].repo], "holdout": self.holdout(n),
-                     "text": text_mode(SOURCES[n].control), "strata": items}
+                     "text": TEXT, "frame": st["frame"], "strata": items}
             _write_atomic(self.root / "val" / n / "index.json", json.dumps(index, indent=1))
         self.save(st)
         return {n: m for (n, _), m in got.items()}
@@ -626,13 +680,17 @@ class Work:
                  for _, q in segs]
         want = {s: {t: sum(sp.get(s, {}).get(t, 0) for sp in split) for t in plan[s]} for s in need}
         pool: Dict[str, List[dict]] = {s: list(st["pool"].get(s, [])) for s in need}
-        for s in need:                                               # an open file encodes as the source does now
-            for p in pool[s]:                                        # (a piece without "text": plain text, FORMAT 4)
-                if p.get("text", TEXT) != text_mode(SOURCES[s].control):
+        for s in need:                                               # an open file encodes as the line does now
+            for p in pool[s]:
+                if p.get("text") != TEXT:
                     raise RuntimeError(f"the open file {p['path']} of {s} (epoch {p['epoch']}) was encoded with text "
-                                       f"mode {p.get('text', TEXT)!r}, the source now encodes with "
-                                       f"{text_mode(SOURCES[s].control)!r}: the line's open files are of another "
-                                       "encoding (a new data line, `nstrain data init`)")
+                                       f"mode {p.get('text')!r}, the data line encodes with {TEXT!r}: the line's "
+                                       "open files are of another encoding (a new data line, `nstrain data init`)")
+                if not F.same(p.get("frame"), st["frame"]):
+                    raise RuntimeError(f"the open file {p['path']} of {s} (epoch {p['epoch']}) holds its documents in "
+                                       f"the frame {F.describe(p.get('frame'))}, the line writes "
+                                       f"{F.describe(st['frame'])}: the line's open files are of another frame (a new "
+                                       "data line, `nstrain data init`)")
         inflight = st.get("inflight") or {}
         if inflight and inflight.get("cycle") != k:
             raise RuntimeError(f"cycle {inflight.get('cycle')} was being prepared; finish it first")
@@ -701,7 +759,7 @@ class Work:
                     else:
                         xs = _split(split[j][s][t], [left[n] for n in use], [float(x[n]) for n in use])
                         ps = [dict(mine[idx[n]], count=left[n]) for n in use]
-                    for n, y in zip(use, self._cuts(ps, xs, st["eos_id"])):
+                    for n, y in zip(use, self._cuts(ps, xs, st["frame"])):
                         if y:
                             p = mine[idx[n]]
                             pieces[s].append(dict(p, bin=self._link(p["bin"], cdir / s), count=y, segment=j))
@@ -714,9 +772,10 @@ class Work:
                 rest.setdefault(s, st["pool"][s])
         consumed = self._audit(k, st, segs, split, pieces, rest)    # before anything is committed
         manifest = {"format": FORMAT, "order": ORDER, "line": st["line"], "parent": st["parent"], "cycle": k,
-                    "start_token": k * C,
+                    "start_token": self.start_token(st, k),
                     "tokens": int(sum(sum(q.values()) for _, q in segs)),
                     "tokenizer_sha256": st["tokenizer_sha256"], "tokenizers_version": st["tokenizers_version"],
+                    "frame": st["frame"],
                     "revisions": st["revisions"],
                     "segments": [{"phase": e["recipe"], "seq_len": e["seq_len"], "weights": e["weights"],
                                   "quota": {s: int(v) for s, v in q.items()}} for e, q in segs],
@@ -781,8 +840,8 @@ class Work:
         return consumed
 
     @staticmethod
-    def _cuts(ps: List[dict], xs: List[int], eos: int) -> List[int]:
-        """The takes ``xs`` of the pieces ``ps`` moved to document ends (one past an EOS, within 64K tokens), the
+    def _cuts(ps: List[dict], xs: List[int], frame: dict) -> List[int]:
+        """The takes ``xs`` of the pieces ``ps`` moved to document ends (``_doc_end``, within 64K tokens), the
         difference carried to the next take; the last take ends exactly at the total (unchanged takes when that
         does not fit)."""
         nz = [n for n, x in enumerate(xs) if x]
@@ -795,7 +854,7 @@ class Work:
                 out[n] = want
                 break
             want = max(0, min(want, p["count"]))
-            cut = _doc_end(p["bin"], p["start"] + want, p["start"] + p["count"], eos) - p["start"] if want else 0
+            cut = _doc_end(p["bin"], p["start"] + want, p["start"] + p["count"], frame) - p["start"] if want else 0
             out[n] = cut
             carry = want - cut + (xs[n] + carry - want)
         if sum(out) != sum(xs) or any(not 0 <= x <= p["count"] for x, p in zip(out, ps)):
@@ -823,10 +882,13 @@ class Work:
             raise RuntimeError(f"{self.state_path} exists")
         parent = Path(parent_root)
         snap = json.loads((parent / "manifests" / f"cycle_{k:05d}.state.json").read_text())
+        if snap.get("format") != FORMAT:                             # (the open files continue as they are)
+            raise RuntimeError(f"{parent}: its cycle {k} was prepared in data line format {snap.get('format', 1)}; a "
+                               f"fork continues the parent's open files and needs format {FORMAT}")
         self.root.mkdir(parents=True, exist_ok=True)
         st = dict(snap, line=line, total_tokens=total, cycle_tokens=cycle_tokens, schedule=schedule, cycles={},
                   parent={"root": str(parent), "line": snap["line"], "cycle": k,
-                          "tokens": (k + 1) * snap["cycle_tokens"]})
+                          "tokens": self.start_token(snap, k + 1), "cycles": self.cycles_before(snap) + k + 1})
         # the open files: hard-linked from the parent first (a link keeps the bytes when the parent's preparer
         # releases its name meanwhile), the ones already gone re-created from their provenance; state.json is written
         # last, so an interrupted fork is completed by running it again
@@ -922,6 +984,10 @@ class Work:
         man = json.loads(text)
         if man["tokenizer_sha256"] != st["tokenizer_sha256"]:
             raise RuntimeError("the manifest was built with another tokenizer")
+        if man.get("format") != FORMAT or not F.same(man.get("frame"), st["frame"]):
+            raise RuntimeError(f"the manifest of cycle {k} is of data line format {man.get('format', 1)} with its "
+                               f"documents in the frame {F.describe(man.get('frame'))}; the line is of format "
+                               f"{FORMAT} and writes {F.describe(st['frame'])}")
         cdir = self.cycle_dir(k)
         if cdir.exists():                                            # writers of a crashed or aborted fetch
             if (cdir / "manifest.json").exists():

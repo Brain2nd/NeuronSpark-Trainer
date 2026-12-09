@@ -10,7 +10,8 @@ values, then the command's tensors; NCCL, in the one order every replica follows
     STATE    the leader's weights, buffers and optimizer state on every replica (``DataParallel.broadcast_``):
              before the first engine, after the checkpoint's load or the launch calibration
     ENGINE   the step engine of a sequence length, captured on every replica at once (its warm-up and its graphs
-             hold the replicas' collectives)
+             hold the replicas' collectives), with the token whose targets the kept loss terms leave out (the
+             frame's start token, nstrain.data.frame; -1: none) -- the loss sums the replicas reduce together
     UPDATE   one update: the learning rate, the weight decay scale, the moving average's step and the update's rows
              (inputs and targets, (2, R, L) int64); replica r trains rows [r R / N, (r + 1) R / N)
     GATHER   the optimizer's split state whole on every replica (``FlatAdamW.gather_``): before a checkpoint, a
@@ -153,8 +154,8 @@ class Replicas:
             self.rep.broadcast_(model, opt)
             self.synced = True
 
-    def engine(self, L: int, accum: int) -> None:
-        self.tell(ENGINE, L, accum)
+    def engine(self, L: int, accum: int, exclude=None) -> None:
+        self.tell(ENGINE, L, accum, -1 if exclude is None else int(exclude))
 
     def split(self, micro_batches: int) -> int:
         """The micro-batches of one replica of an update of ``micro_batches``."""
@@ -315,7 +316,7 @@ def follow(run) -> int:
             _probe(model, arena, buf, rep)
             del buf
         elif op == ENGINE:
-            L, accum = int(a), int(b)
+            L, accum, exclude = int(a), int(b), (None if int(cc) < 0 else int(cc))
             if engine is not None:
                 engine.release()
                 engine = None
@@ -325,8 +326,8 @@ def follow(run) -> int:
             M.recompute(model, s.activation_checkpointing)
             t0 = time.time()
             engine = StepEngine(model, opt, s.micro_rows, L, accum, o.grad_clip, arena=arena, data_parallel=rep,
-                                before_capture=lambda: None)         # (the leader's validation warm-up: the engine
-                                                                     # gathers the optimizer before it, a collective)
+                                before_capture=lambda: None,         # (the leader's validation warm-up: the engine
+                                exclude=exclude)                     # gathers the optimizer before it, a collective)
             torch.cuda.empty_cache()
             print(f"replica {rank}: engine {accum} x {s.micro_rows} x {L} captured in {time.time() - t0:.0f} s, "
                   f"{torch.cuda.memory_allocated() / 2**30:.1f} GiB", flush=True)

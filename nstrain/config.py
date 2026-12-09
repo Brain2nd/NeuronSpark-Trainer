@@ -9,6 +9,10 @@ produces lives next to it (checkpoints/, run.log, heartbeat, tracker_run.json, s
      "data_work": "/data/trunk",              # the line's data work directory (nstrain.data.work)
      "val_work": "/data/trunk",               # the work directory holding the held-out streams (val/)
      "fork_from": null,                       # a branch: the parent's kept cycle-end checkpoint directory
+     "continue_parent": false,                # a branch that is its parent continued in another form (a change of
+                                              # frame, nstrain.data.frame): its SwanLab rows go on in the parent's
+                                              # run after the fork update (nstrain.tracker) and its backup replaces
+                                              # the parent's in the parent's repository (nstrain.backup)
      "seed": 0, "data_seed": 0,               # model launch seed; sample order seed
      "tokens_per_update": 1048576,            # the same for every sequence length; or a batch-size ramp, pieces
                                               # [{"from": 0, "to": 11.7e9, "tokens": 393216}, ...] by the tokens
@@ -29,7 +33,7 @@ produces lives next to it (checkpoints/, run.log, heartbeat, tracker_run.json, s
              "from_tokens": 2e9},             # average moves by (update tokens / horizon) per update, starting as a
                                               # copy of the parameters at from_tokens trained (the warmup's end);
                                               # validated beside the parameters (ema/val_<L>/...); null: none
-     "metrics": "2026-11-03",                 # the version of the metric set the line records (nstrain.probes
+     "metrics": "2026-12-09",                 # the version of the metric set the line records (nstrain.probes
                                               # METRICS_VERSION): a trainer computing another set refuses to start
                                               # (allow_changes "metrics" lets a line adopt the code's)
      "checkpoints": {"every_tokens": 2e9, "keep_last": 3},
@@ -186,6 +190,7 @@ class RunConfig:
     seed: int
     data_seed: int
     fork_from: Optional[str] = None
+    continue_parent: bool = False
     checkpoints: Checkpointing = field(default_factory=Checkpointing)
     validation: Validation = field(default_factory=Validation)
     stop_at_tokens: Optional[float] = None
@@ -402,6 +407,8 @@ def validate(c: RunConfig) -> List[str]:
     k = c.tracker.key_file
     if k is not None and not Path(k).is_absolute():
         p.append(f"tracker.key_file {k!r} must be an absolute path")  # (that it exists: the start checks)
+    if c.continue_parent and c.fork_from is None:
+        p.append("continue_parent: a branch continues its parent; the line has no fork_from")
     b = c.backup
     if b is not None:
         if not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", b.repo):

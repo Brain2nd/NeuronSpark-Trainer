@@ -9,7 +9,9 @@ The cycle's segments are read in order (stable / decay / long ...).  Within a se
   and from several files of each, nstrain.data.work; documents shuffled inside each file, nstrain.data.tokenize) is
   cut into windows of ``seq_len + 1`` tokens at multiples of ``seq_len`` (the usual packing with one token of overlap
   for the target), and the source's samples take these windows in a seeded random order, so every update draws each
-  source's samples uniformly from the whole segment instead of from one file after another.
+  source's samples uniformly from the whole segment instead of from one file after another.  A window is a stretch
+  of documents in the line's frame (``frame``, nstrain.data.frame: ``[bos] document eos``); it starts and ends
+  anywhere in a document.
 
 The order is fixed by (seed, cycle, segment).  Resuming: ``CycleStream(manifest, start=i)`` continues at sample ``i``;
 the window of a sample is a function of its index (no other state).  ``rank / world`` take every ``world``-th sample.
@@ -23,6 +25,8 @@ from typing import Dict, Iterator, List, Tuple
 
 import numpy as np
 
+from nstrain.data import frame as F
+from nstrain.data.tokenize import TEXT
 from nstrain.data.work import FORMAT
 from nstrain.data.work import ORDER as ORDER_FORMAT     # (pieces per segment, windows in a random order)
 
@@ -68,6 +72,11 @@ class CycleStream:
         if self.m.get("format") != FORMAT:
             raise RuntimeError(f"manifest {manifest}: data line format {self.m.get('format', 1)}, this reader reads "
                                f"format {FORMAT} (its streams are of another encoding)")
+        self.frame = F.check(self.m.get("frame"))                    # every document of its streams stands in it
+        other = sorted({str(p.get("text")) for ps in self.m["sources"].values() for p in ps} - {TEXT})
+        if other:                                                    # (and is encoded as the data line encodes)
+            raise RuntimeError(f"manifest {manifest}: pieces of the text modes {other}, this reader reads {TEXT!r} "
+                               "(nstrain.data.tokenize)")
         self.names = sorted(self.m["sources"])
         nseg = len(self.m["segments"])
         self.readers = {(j, s): _SourceReader([p for p in self.m["sources"][s] if p["segment"] == j])

@@ -27,9 +27,9 @@ import numpy as np
 import torch
 
 from nstrain import batch as batches
-from nstrain.data.sources import SOURCES
+from nstrain.data import frame as F
 from nstrain.data.stream import CycleStream
-from nstrain.data.tokenize import text_mode
+from nstrain.data.tokenize import TEXT
 
 UNSERVED_S = 120.0       # a released cycle with no preparer serving the line this long: an error (shorter: a handover)
 
@@ -93,13 +93,16 @@ def update_mix(cs: CycleStream, a: int, b: int) -> Dict[Tuple[str, str], Tuple[i
 
 
 class Line:
-    """The cycles of one data line (an nstrain.data.work directory), consumed from a given progress."""
+    """The cycles of one data line (an nstrain.data.work directory), consumed from a given progress.  ``frame``: the
+    frame the reader expects of every cycle (the line's, nstrain.data.frame); a cycle of another frame is an error."""
 
-    def __init__(self, work: str, tokens_per_update, seed: int = 0, wait_s: float = 30.0):
+    def __init__(self, work: str, tokens_per_update, seed: int = 0, wait_s: float = 30.0,
+                 frame: Optional[dict] = None):
         self.root = Path(work)
         self.tpu = batches.pieces(tokens_per_update)                 # a number, or the pieces of a ramp
         self.seed = seed
         self.wait_s = wait_s
+        self.frame = frame
 
     def manifest(self, k: int, wait: bool = True) -> Optional[Path]:
         """Cycle k's manifest once the preparer made it visible; None at the end of the line (or at once with
@@ -163,6 +166,9 @@ class Line:
             if man is None:
                 return
             cs = CycleStream(str(man), seed=self.seed, start=i, expect_sha256=want)
+            if self.frame is not None and not F.same(cs.frame, self.frame):
+                raise RuntimeError(f"cycle {k}: its streams hold their documents in the frame {F.describe(cs.frame)}, "
+                                   f"the line's is {F.describe(self.frame)}")
             if order and order != cs.digest:
                 raise RuntimeError(f"cycle {k}: the sample order differs from the checkpoint's ({cs.digest} != "
                                    f"{order}; another numpy or reader?): resuming would repeat and skip data")
@@ -266,12 +272,14 @@ def _rows_per_file(n: int, files: List[dict], seq_len: int, source: str, stratum
                                f"of {seq_len}, fewer than {n}")
 
 
-def val_rows(work: str, seq_len: int, rows: int, unit: int = 1) -> Dict[str, List[Tuple[str, float, np.ndarray]]]:
+def val_rows(work: str, seq_len: int, rows: int, unit: int = 1,
+             frame: Optional[dict] = None) -> Dict[str, List[Tuple[str, float, np.ndarray]]]:
     """Each source's validation rows (``val/<source>/index.json``, nstrain.data.work.build_val): per stratum,
     (stratum, its share of the source, (n, seq_len + 1) rows), n = ``rows`` x the share rounded to a multiple of
     ``unit``, at least ``unit``; a stratum's rows split over its files by their held-out tokens (``_rows_per_file``),
     each file's rows the windows from the head of its stream (held-out documents, shuffled).  A source's loss is the
-    share-weighted mean of its strata's, so every stratum counts at its share whatever its row count."""
+    share-weighted mean of its strata's, so every stratum counts at its share whatever its row count.  ``frame``: the
+    frame of the line the rows are for; held-out rows of another frame are an error."""
     out: Dict[str, List[Tuple[str, float, np.ndarray]]] = {}
     root = Path(work) / "val"
     for d in sorted(root.iterdir()) if root.exists() else []:
@@ -279,11 +287,14 @@ def val_rows(work: str, seq_len: int, rows: int, unit: int = 1) -> Dict[str, Lis
         if not idx.exists():
             continue
         index = json.loads(idx.read_text())
-        mode = text_mode(SOURCES[d.name].control if d.name in SOURCES else ())
-        if index.get("text") != mode:                                # (encoded as the data line encodes now)
+        if index.get("text") != TEXT:                                # (encoded as the data line encodes now)
             raise RuntimeError(f"{d.name}: the held-out rows were encoded with text mode {index.get('text')!r}, the "
-                               f"data line encodes with {mode!r}: rebuild them (`nstrain data val --work {work} "
+                               f"data line encodes with {TEXT!r}: rebuild them (`nstrain data val --work {work} "
                                f"--sources {d.name}`)")
+        if frame is not None and not F.same(index.get("frame"), frame):
+            raise RuntimeError(f"{d.name}: the held-out rows hold their documents in the frame "
+                               f"{F.describe(index.get('frame'))}, the data line writes {F.describe(frame)}: rebuild "
+                               f"them (`nstrain data val --work {work} --sources {d.name}`)")
         strata = []
         for t in index["strata"]:
             n = max(unit, int(round(rows * t["share"] / unit)) * unit)

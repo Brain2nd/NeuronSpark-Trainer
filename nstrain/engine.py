@@ -6,10 +6,12 @@ Four graphs share one memory pool:
   first micro-batch of an update and the others; the loss is scaled by ``1 / accum`` (a device scalar: an update may
   have another number of micro-batches than the last, a batch-size ramp, nstrain.batch, without a new capture) and the
   gradients accumulate in the flat gradient buffers of :class:`FlatAdamW` (the parameters' ``.grad`` are views into
-  them); the loss terms accumulate in static sums.  In ``micro_first`` the weights the optimizer lists as
-  ``written_first`` (the projections and the tied embedding: the linear operator's GEMM writes each one's gradient
-  before anything else in the backward) are armed (``neuronspark.ops.linear.arm_grad_overwrite_``), so their first
-  GEMM writes the gradient instead of adding it into zeros, and the step does not zero their part of the buffers;
+  them); the loss terms accumulate in static sums (with ``exclude``, a token id, also the three terms over the
+  targets other than that token, neuronspark's ``loss(..., exclude=)``: the loss of a line whose rows gained a start
+  token before every document, over the targets its rows had before).  In ``micro_first`` the weights the optimizer
+  lists as ``written_first`` (the projections and the tied embedding: the linear operator's GEMM writes each one's
+  gradient before anything else in the backward) are armed (``neuronspark.ops.linear.arm_grad_overwrite_``), so their
+  first GEMM writes the gradient instead of adding it into zeros, and the step does not zero their part of the buffers;
   the capture refuses a ``micro_first`` that leaves one of them armed (a weight its backward did not reach).  The
   gradients autograd itself accumulates (every parameter the linear operator does not write: the vectors, the
   lexical tables, the matrices read in fp32) are added by multi-tensor kernels instead of one add per parameter
@@ -219,8 +221,10 @@ class FusedAccumulation:
 class StepEngine:
     def __init__(self, model, optimizer: FlatAdamW, rows: int, seq_len: int, accum: int,
                  grad_clip: float = 1.0, warmup_iters: int = 3, compile: bool = False, arena=None,
-                 before_capture=None, data_parallel=None, after_attach=None):
+                 before_capture=None, data_parallel=None, after_attach=None, exclude=None):
         self.model, self.opt = model, optimizer
+        self.exclude = None if exclude is None else int(exclude)     # (every replica's engine: the same, as the
+                                                                     # sums are reduced across them)
         self.rep = data_parallel if data_parallel is not None and data_parallel.world > 1 else None
         if self.rep is None and optimizer.sharding is not None:
             raise RuntimeError("StepEngine: the optimizer is split among data-parallel replicas (FlatAdamW.shard); "
@@ -233,8 +237,8 @@ class StepEngine:
         self.y = torch.zeros((self.rows, self.L), dtype=torch.int64, device=self.dev)
         f32 = dict(dtype=torch.float32, device=self.dev)
         self.inv_accum = torch.full((), 1.0 / (self.accum * self.world), **f32)   # the micro-batches' loss scale
-        self.sums = torch.zeros(3, **f32)                            # (set per update); the loss terms' sums
-        self.loss_sum, self.ce_sum, self.aux_sum = self.sums[0], self.sums[1], self.sums[2]
+        self.sums = torch.zeros(3 if self.exclude is None else 6, **f32)   # (set per update); the loss terms' sums,
+        self.loss_sum, self.ce_sum, self.aux_sum = self.sums[0], self.sums[1], self.sums[2]   # then the kept ones
         self.gnorm = torch.zeros((), **f32)
         self.gnorms = torch.zeros(len(optimizer.groups), **f32)      # per parameter group (the diagnostic of a
         self.group_names = [g["name"] for g in optimizer.groups]     # spike: nstrain.trainer logs them by name)
@@ -281,21 +285,31 @@ class StepEngine:
             raise RuntimeError(f"StepEngine: {len(left)} weight(s) the optimizer lists as written first got no "
                                f"gradient from the linear operator in the backward: {[names.get(id(p)) for p in left]}")
 
-    def _micro(self, first: bool = False) -> None:
-        out = self.loss_fn(self.x, self.y)
-        self._backward(out.loss * self.inv_accum, first)
+    def _loss(self):
+        if self.exclude is None:
+            return self.loss_fn(self.x, self.y)
+        return self.loss_fn(self.x, self.y, exclude=self.exclude)
+
+    def _add_sums(self, out) -> None:
         self.loss_sum.add_(out.loss.detach())
         self.ce_sum.add_(out.ce.detach())
         self.aux_sum.add_(out.aux.detach())
+        if self.exclude is not None:                                 # (the loss formed as the model forms it)
+            self.sums[3].add_(out.ce_kept + out.aux_kept)
+            self.sums[4].add_(out.ce_kept)
+            self.sums[5].add_(out.aux_kept)
+
+    def _micro(self, first: bool = False) -> None:
+        out = self._loss()
+        self._backward(out.loss * self.inv_accum, first)
+        self._add_sums(out)
 
     def _micro_last(self, first: bool = False) -> None:
         self.rep.begin()
-        out = self.loss_fn(self.x, self.y)
+        out = self._loss()
         self.rep.forward_done()
         self._backward(out.loss * self.inv_accum, first)
-        self.loss_sum.add_(out.loss.detach())
-        self.ce_sum.add_(out.ce.detach())
-        self.aux_sum.add_(out.aux.detach())
+        self._add_sums(out)
         self.rep.finish(self.sums)
         self.sums.mul_(1.0 / self.world)
 
@@ -400,7 +414,9 @@ class StepEngine:
         """One optimizer update over the micro-batches of the pinned (accum * rows, L) inputs / targets (``accum``
         their number: the update's tokens over the micro-batch's, any number) at the base learning rate ``base_lr``,
         the weight decay scale ``wd_scale`` (1: the groups' values) and the moving average's step ``ema_c`` (0: the
-        average untouched).  Returns (metrics, applied); a non-finite gradient norm skips the update."""
+        average untouched).  Returns (metrics, applied); a non-finite gradient norm skips the update.  The metrics:
+        ``loss``, ``ce``, ``aux`` (the micro-batches' mean), with ``exclude`` also ``loss_kept``, ``ce_kept``,
+        ``aux_kept``, and the gradient norms."""
         if inputs.ndim != 2 or inputs.shape[1] != self.L or inputs.shape[0] % self.rows or inputs.shape[0] == 0:
             raise ValueError(f"update of shape {tuple(inputs.shape)}, engine is (n x {self.rows}) x {self.L}")
         self._check_split()
@@ -411,12 +427,13 @@ class StepEngine:
             sl = slice(m * self.rows, (m + 1) * self.rows)
             self.micro_batch(inputs[sl], targets[sl], first=m == 0, last=m == accum - 1)
         self.graphs["norm"].replay()
-        sums = torch.cat([torch.stack([self.gnorm, self.loss_sum, self.ce_sum, self.aux_sum]), self.gnorms,
-                          self.gnorm_buckets]).tolist()
+        ns = int(self.sums.numel())
+        sums = torch.cat([self.gnorm.reshape(1), self.sums, self.gnorms, self.gnorm_buckets]).tolist()
         gn, ng = sums[0], len(self.group_names)
-        metrics = {"loss": sums[1] / accum, "ce": sums[2] / accum, "aux": sums[3] / accum,
-                   "grad_norm": gn, "grad_norms": dict(zip(self.group_names, sums[4:4 + ng])),
-                   "grad_norm_buckets": dict(zip(self.opt.buckets, sums[4 + ng:]))}
+        terms = ("loss", "ce", "aux", "loss_kept", "ce_kept", "aux_kept")[:ns]
+        metrics = {k: v / accum for k, v in zip(terms, sums[1:1 + ns])}
+        metrics.update({"grad_norm": gn, "grad_norms": dict(zip(self.group_names, sums[1 + ns:1 + ns + ng])),
+                        "grad_norm_buckets": dict(zip(self.opt.buckets, sums[1 + ns + ng:]))})
         if not math.isfinite(gn) or not math.isfinite(metrics["loss"]):
             self.opt.zero_grad()
             self._zero_sums()

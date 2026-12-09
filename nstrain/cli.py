@@ -1,6 +1,6 @@
 """``nstrain``: the NeuronSpark trainer's command line (one entry point for data, lines, supervision, checks).
 
-    nstrain data init --work W --eos-id 1 --cycle-tokens 2e10 [--tokenizer T] [--total-tokens N | --plan P]
+    nstrain data init --work W --cycle-tokens 2e10 [--tokenizer T] [--frame F] [--total-tokens N | --plan P]
     nstrain data {calibrate,val} --work W [--sources ...]        nstrain data adopt-calibration --work W --from STATE
     nstrain data {prepare,release,rebuild} --work W --cycle K    nstrain data append --work W --recipe R --from-token T
     nstrain data fork --work B --from TRUNK --at-cycle K --plan decay:25e9,long:4e9 --line b1 [--cycle-tokens C]
@@ -69,7 +69,10 @@ def _parser() -> argparse.ArgumentParser:
     p = ds.add_parser("init")
     p.add_argument("--work", required=True)
     p.add_argument("--tokenizer")
-    p.add_argument("--eos-id", type=int, required=True)
+    p.add_argument("--frame", help="bos=<token|none>,eos=<token>: the tokens around every document, declared; only "
+                                   "for a tokenizer whose own files leave them open (they are read from its "
+                                   "tokenizer_config.json and template; a declaration that differs from a token the "
+                                   "files fix is refused; nstrain.data.frame)")
     p.add_argument("--cycle-tokens", type=float, required=True)
     p.add_argument("--total-tokens", type=float)
     p.add_argument("--plan", help="recipe:tokens,... (default: the open-ended stable recipe of a trunk)")
@@ -166,7 +169,10 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("stop", help="stop with a checkpoint at the next update boundary (or a cycle end)")
     p.add_argument("run")
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--at-cycle-end", type=int, help="after the last update of this data cycle")
+    g.add_argument("--at-cycle-end", type=int, help="after the last update of this data cycle of the line (its own "
+                                                     "count, as `nstrain status` and the checkpoints give it; a "
+                                                     "branch's data/cycle on the tracker adds the cycles of the "
+                                                     "lines it was forked from)")
     g.add_argument("--now", action="store_true", help="SIGTERM to the supervisor (stops at the next boundary too)")
     p = sub.add_parser("backup", help="the checkpoint due (at every validation) to the line's Hugging Face repository")
     p.add_argument("run")
@@ -269,8 +275,8 @@ def _data(a) -> int:
         return 0
     if a.dcmd == "status":
         st = w.load()
-        print(json.dumps({k: st[k] for k in ("line", "parent", "total_tokens", "cycle_tokens", "cursor", "cycles")},
-                         indent=1))
+        print(json.dumps({k: st[k] for k in ("line", "parent", "frame", "total_tokens", "cycle_tokens", "cursor",
+                                             "cycles")}, indent=1))
         print([{k: e[k] for k in ("from", "recipe", "seq_len")} for e in st["schedule"]])
         print({k: round(v, 3) for k, v in st["bytes_per_token"].items()})
         return 0
@@ -280,7 +286,12 @@ def _data(a) -> int:
             if not tok:
                 raise SystemExit("--tokenizer (or \"tokenizer\" in the host settings)")
             sched, total = mixture.parse_plan(a.plan) if a.plan else (None, a.total_tokens)
-            w.init(tok, a.eos_id, a.cycle_tokens, total, sched, a.line, a.open_files, max_strata=a.max_strata)
+            from nstrain.data import frame as F
+            st = w.init(tok, a.cycle_tokens, total, sched, a.line, a.open_files, max_strata=a.max_strata,
+                        declared_frame=None if a.frame is None else F.parse_declared(a.frame))
+            src = st["frame_source"]
+            print(f"documents are written as {F.describe(st['frame'])}: bos_token {src['bos_token']!r}, eos_token "
+                  f"{src['eos_token']!r}" + (" (declared)" if src["declared"] else " (the tokenizer's own files)"))
             src = host.get("calibration_from")
             if src:
                 _adopt(w, src)

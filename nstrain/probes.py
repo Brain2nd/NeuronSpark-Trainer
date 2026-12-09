@@ -17,12 +17,14 @@ validation rows: ``val_<L>/dendritic/<name>`` over every dendritic head of the m
   ``layer<NN>/firing_last_seg``, the layer's firing rate in the row's last segment, and ``retention_seg<k>_p50`` /
   ``retention_seg<k>_max``, the median and the slowest head's retention from the row's first token to the end of
   segment k (over every head): the decay curve of the row's start along the long rows, past the training length;
-* at the rows' document boundaries (an EOS followed by the next document's first token): ``boundaries``, their count
-  (over every head only), and when it is not 0: ``boundary_retention_p50`` and ``boundary_retention_max``, the median
-  and the slowest head's retention across a boundary (``exp(A (dt_e + dt_e+1))``, what is left of the old document's
-  potential after the new one's first token); ``boundary_step_ratio_p50`` and ``boundary_step_ratio_max``, the heads'
-  mean step over a boundary's two tokens over their mean step elsewhere (well above 1: a head that flushes its
-  compartments at the boundaries).
+* at the rows' document boundaries (an end token through the next document's first token: the two tokens, with the
+  start token between them where the line's frame has one, nstrain.data.frame; a boundary the row cuts off is none):
+  ``boundaries``, their count (over every head only), and when it is not 0: ``boundary_retention_p50`` and
+  ``boundary_retention_max``, the median and the slowest head's retention across a boundary (``exp(A sum dt)`` over
+  its tokens, what is left of the old document's potential after the new one's first token);
+  ``boundary_step_ratio_p50`` and ``boundary_step_ratio_max``, the heads' mean step over a boundary's tokens over their
+  mean step at the other tokens (neither an end token, a start token nor the token after one) (well above 1: a head
+  that flushes its compartments at the boundaries).
 
 The hippocampal probe metrics, from a ``neuronspark.utils.probe.HippocampalProbe`` that saw the same rows:
 ``val_<L>/hippocampal/layer<NN>/<name>`` per hippocampal layer and ``val_<L>/hippocampal/<name>`` over the model:
@@ -31,8 +33,9 @@ The hippocampal probe metrics, from a ``neuronspark.utils.probe.HippocampalProbe
   mean step (the row length over the channel's decay exponent; the layer's 256 channels, or every layer's);
 * ``clock_tau_head<h>`` per layer and ``clock_tau_p50``, ``clock_tau_max`` over the model: the tokens over which a
   head's pool clock (its eligibility bias) runs one e-fold at the row's mean step;
-* ``clock_boundary_step_ratio``: the clock's mean increment over a document boundary's two tokens over its increment
-  elsewhere (per layer; the mean over the layers for the model), with the probe's ``boundaries`` (over the model);
+* ``clock_boundary_step_ratio``: the clock's mean increment over a document boundary's tokens over its increment at
+  the other tokens (as the dendritic probe's; per layer, the mean over the layers for the model), with the probe's
+  ``boundaries`` (over the model);
 * ``write_head<h>`` per layer and ``write_p50``, ``write_max`` over the model: the mean write tag of a head (the
   fraction of a token's value entering the pool);
 * ``gate_firing``, ``ffn_in_firing``, ``ffn_gate_firing``, ``ffn_up_firing``: the firing rates of the write gate,
@@ -66,10 +69,15 @@ nstrain.trainer.param_bucket; ``opt/<bucket>/<name>``, the norms only):
 
 The loss by the target's position in its document (:class:`DocPosition`, from the per-token cross entropy of the
 validation rows; ``val_<L>/docpos/bin<k>``, the recipe-weighted mean over the sources): bin 0 the first token of a
-document (predicted from the EOS before it), bin k >= 1 the tokens 2^(k-1) to 2^k - 1 after it, for the bins a row
-of the length can reach; the tokens before a row's first EOS (a document the row cuts into) are left out
-(``val_<L>/docpos/tokens_frac``: the share of the tokens counted).  How much the model gains from each doubling of
-the context it has of a document.
+document (predicted from the token before it: the start token of the line's frame, nstrain.data.frame, or in a frame
+without one the end token of the document before), bin k >= 1 the tokens 2^(k-1) to 2^k - 1 after it, for the bins a
+row of the length can reach; the tokens of the document a row cuts into are left out (``val_<L>/docpos/tokens_frac``:
+the share of the targets that are a document's tokens or its end token counted).  How much the model gains from each
+doubling of the context it has of a document.  In a frame with a start token the start tokens are targets too, each
+predicted from the end token before it; they are in no bin: ``val_<L>/docpos/start`` is their mean cross entropy and
+``val_<L>/docpos/start_frac`` their share of the rows' targets.  A start token is a target equal to the frame's start
+token, as the held-out loss and the training loss count them (a "<s>" a document's text writes, which encodes as
+that token, is one too; an end token a text writes is followed by the text's next token, a target in its bin).
 """
 from __future__ import annotations
 
@@ -86,7 +94,7 @@ DOCPOS_BINS = 17                     # position-in-document bins: 0 the document
 # optimizer_metrics and what they measure); run.json ``metrics`` names the set a line records, and a trainer of another
 # version does not start that line (nstrain.checks.preflight): the set of a line is decided before it starts, not
 # patched along the way
-METRICS_VERSION = "2026-11-03"
+METRICS_VERSION = "2026-12-09"
 
 RETENTION_SLOW = 0.9                 # a head keeping more than this over the row is a slow-leak head
 RETENTION_TAIL = 0.5                 # the heads keeping more than this over the row: the tail below the slow-leak ones
@@ -204,25 +212,35 @@ def _hippocampal_readings(summary: dict):
 
 class DocPosition:
     """Sums of the per-token cross entropy and token counts by position-in-document bin, per source (see the module
-    docstring); ``add`` takes the rows' inputs (B, T) and their per-token cross entropy (B, T) on the device."""
+    docstring); ``add`` takes the rows' inputs and targets (B, T) and their per-token cross entropy (B, T) on the
+    device.  ``frame``: the frame of the rows' documents (nstrain.data.frame)."""
 
-    def __init__(self, eos_id: int, T: int) -> None:
-        self.eos, self.T = int(eos_id), int(T)
+    def __init__(self, frame: dict, T: int) -> None:
+        self.bos, self.eos, self.T = frame["bos_id"], int(frame["eos_id"]), int(T)
+        # the input a document's first token is predicted from: the frame's start token, or (a frame without one)
+        # the end token of the document before
+        self.anchor = self.eos if self.bos is None else int(self.bos)
         self.sums: Dict[str, torch.Tensor] = {}
         self.counts: Dict[str, torch.Tensor] = {}
+        self.start: Dict[str, torch.Tensor] = {}                     # (sum, count) over the start-token targets
         self.seen: Dict[str, int] = {}
 
     @torch.no_grad()
-    def add(self, source: str, inputs: torch.Tensor, ce: torch.Tensor) -> None:
+    def add(self, source: str, inputs: torch.Tensor, targets: torch.Tensor, ce: torch.Tensor) -> None:
         B, T = (int(x) for x in inputs.shape)
-        if T != self.T or tuple(ce.shape) != (B, T):
-            raise ValueError(f"DocPosition: rows of {self.T} tokens, got inputs {tuple(inputs.shape)} and "
-                             f"cross entropy {tuple(ce.shape)}")
+        if T != self.T or tuple(targets.shape) != (B, T) or tuple(ce.shape) != (B, T):
+            raise ValueError(f"DocPosition: rows of {self.T} tokens, got inputs {tuple(inputs.shape)}, targets "
+                             f"{tuple(targets.shape)} and cross entropy {tuple(ce.shape)}")
         pos = torch.arange(T, device=inputs.device)
-        last = torch.cummax(torch.where(inputs == self.eos, pos.expand(B, T), torch.full_like(inputs, -1)),
-                            dim=1).values                                # the last EOS at or before each token
+        last = torch.cummax(torch.where(inputs == self.anchor, pos.expand(B, T), torch.full_like(inputs, -1)),
+                            dim=1).values                                # the last anchor at or before each token
         valid = last >= 0
-        d = pos.expand(B, T) - last                                      # 0: the EOS itself predicts the first token
+        if self.bos is not None:                                         # a start-token target (the next
+            starts = targets == self.bos                                 # document's, after its end token): in no bin
+            e = torch.stack([(ce.double() * starts).sum(), starts.sum().double()])
+            self.start[source] = self.start.get(source, torch.zeros_like(e)) + e
+            valid = valid & ~starts
+        d = pos.expand(B, T) - last                                      # 0: the anchor predicts the first token
         bins = torch.where(d <= 0, torch.zeros_like(d), torch.floor(torch.log2(d.clamp_min(1).double())).long() + 1)
         bins = bins.clamp_max(DOCPOS_BINS - 1)[valid]
         s = torch.zeros(DOCPOS_BINS, dtype=torch.float64, device=inputs.device).index_add_(0, bins, ce[valid].double())
@@ -234,7 +252,8 @@ class DocPosition:
     def metrics(self, key: str, recipe: dict) -> Dict[str, float]:
         """``<key>/docpos/bin<k>`` for the bins a row can reach, the recipe-weighted mean over the recipe's sources
         of their mean cross entropy in the bin (a source without tokens in a bin is left out of that bin), and
-        ``<key>/docpos/tokens_frac``."""
+        ``<key>/docpos/tokens_frac``; in a frame with a start token also ``<key>/docpos/start`` (the recipe-weighted
+        mean of the sources' mean cross entropy of the start-token targets) and ``<key>/docpos/start_frac``."""
         mine = {n: float(w) for n, w in recipe.items() if w > 0 and n in self.sums}
         out = {}
         reach = attn_bins(self.T)
@@ -248,8 +267,20 @@ class DocPosition:
             if den > 0:
                 out[f"{key}/docpos/bin{k}"] = num / den
         counted = sum(float(self.counts[n].sum()) for n in mine)
-        seen = sum(self.seen[n] for n in mine)
-        out[f"{key}/docpos/tokens_frac"] = counted / seen if seen else 0.0
+        seen = sum(self.seen[n] for n in mine)                       # every target
+        starts = sum(float(self.start[n][1]) for n in mine) if self.bos is not None else 0.0
+        text = seen - starts                                         # a document's tokens and its end token
+        out[f"{key}/docpos/tokens_frac"] = counted / text if text else 0.0
+        if self.bos is not None:
+            num = den = 0.0
+            for n, w in mine.items():
+                c = float(self.start[n][1])
+                if c > 0:
+                    num += w * float(self.start[n][0]) / c
+                    den += w
+            if den > 0:
+                out[f"{key}/docpos/start"] = num / den
+            out[f"{key}/docpos/start_frac"] = starts / seen if seen else 0.0
         return out
 
 

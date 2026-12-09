@@ -9,7 +9,12 @@ SwanLab Cloud (swanlab.cn) is reachable from mainland China and from outside it.
   logged twice; before that, the replayed updates are compared with the server's copy (:meth:`check_replay`).  A
   replay that differs (e.g. recomputed with another micro-batch shape after a change of GPU mode) is reported and the
   line stays in its run: the server keeps its rows up to its last step and the run continues after them.  A line gets
-  a new run only for a rollback or a branch.
+  a new run only for a rollback or a branch.  A resume gives the run's config again: the client (0.10.6) sets the
+  config given at a resume as the run's, an empty one when none is given.
+* Continuation (a branch whose ``continue_parent`` is set, run.json: the line goes on where its parent stopped, in
+  another form -- a change of frame, nstrain.data.frame): no new run; the branch's rows go on in the parent's run after
+  the fork update (:meth:`continue_run`: the server must hold no step above it), and the run's config becomes the
+  branch's with ``continues`` (the parent line, the fork update and tokens, the parent's settings).
 * Rollback (continuing from an earlier checkpoint on purpose, with different results): a new run of the same name,
   backfilled from the old run's server history up to S (every step, checked: :meth:`history`), with
   ``rollback_of`` / ``rollback_step`` in its config.  SwanLab cannot rename, tag or regroup an existing run (neither
@@ -58,10 +63,15 @@ AXIS = "tokens"
 KEYS_PER_READ = 50                                                   # metric keys per history request
 
 
+class ContinuationRefused(RuntimeError):
+    """The parent's run holds updates above the fork: a branch cannot continue it (:meth:`Tracker.continue_run`)."""
+
+
 class RunRecord:
     """``<ckpt_root>/tracker_run.json``: the line's SwanLab run (``run_id``), how it was created (``kind``: start,
-    branch, rollback), the run and step its history is backfilled from (``source``, ``source_step``) and whether that
-    backfill is complete (``ready``).  Written atomically."""
+    branch, rollback; continue, a branch going on in its parent's run, with ``continues``: the parent line, the fork
+    update and tokens, the parent's settings), the run and step its history is backfilled from or continued after
+    (``source``, ``source_step``) and whether that is complete (``ready``).  Written atomically."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -209,11 +219,24 @@ class Tracker:
                               config=dict(self.config, **(extra_config or {})))
         return self.run.id
 
-    def resume(self, run_id: str, ckpt_step: int) -> str:
-        """Continue ``run_id``; the server's rows above ``ckpt_step`` are kept for :meth:`check_replay`."""
-        self.run = self._init(id=run_id, resume="must")
+    def resume(self, run_id: str, ckpt_step: int, extra_config: Optional[dict] = None) -> str:
+        """Continue ``run_id`` with this line's config (``extra_config`` added: the entries of the run's origin, as at
+        its creation); the server's rows above ``ckpt_step`` are kept for :meth:`check_replay`."""
+        self.run = self._init(id=run_id, resume="must", config=dict(self.config, **(extra_config or {})))
         self.replay = {r["_step"]: r for r in self.history(self._path(run_id), above=ckpt_step, keys=REPLAY_KEYS)}
         return self.run.id
+
+    def continue_run(self, run_id: str, fork_step: int, extra_config: Optional[dict] = None) -> str:
+        """Go on in the parent's run ``run_id`` after ``fork_step``, the update of the checkpoint the branch starts
+        from.  Refused (:class:`ContinuationRefused`, nothing changed on the server) when the server holds a step
+        above it: the parent went on past the fork in this run, and the branch's rows up to the run's last step would
+        be dropped."""
+        above = self.steps(self._path(run_id), above=fork_step)
+        if above:
+            raise ContinuationRefused(f"SwanLab run {run_id} holds {len(above)} updates above the fork update "
+                                      f"{fork_step} ({min(above)}..{max(above)}): the parent went on past the fork in "
+                                      "it, so the branch cannot continue it")
+        return self.resume(run_id, fork_step, extra_config)
 
     def steps_from(self, run_id: str, lo: int) -> set:
         """The steps the server holds for ``run_id`` from ``lo`` on."""
@@ -230,18 +253,21 @@ class Tracker:
             self._tick(n)
         return n
 
-    def confirm(self, run_id: str, upto: int) -> None:
-        """Wait until the server holds steps 1..``upto`` of ``run_id`` (a backfill's rows: the client delivers them
-        asynchronously, and a process killed before that loses what it had not sent), retried like every call."""
+    def confirm(self, run_id: str, upto: int, steps: Optional[Iterable[int]] = None) -> None:
+        """Wait until the server holds steps 1..``upto`` of ``run_id`` (``steps``: those steps instead; a backfill's
+        rows, rows sent again: the client delivers them asynchronously, and a process killed before that loses what it
+        had not sent), retried like every call."""
         path = self._path(run_id)
+        want = sorted(set(int(s) for s in steps)) if steps is not None else list(range(1, upto + 1))
+        lo = (want[0] - 1) if want else 0
 
         def go():
-            got = set(self._read(self._api().run(path), [AXIS], 0, upto))
-            missing = [s for s in range(1, upto + 1) if s not in got]
+            got = set(self._read(self._api().run(path), [AXIS], lo, upto))
+            missing = [s for s in want if s not in got]
             if missing:
-                raise RuntimeError(f"{len(missing)} of the steps 1..{upto} are not on the server yet (first "
-                                   f"{missing[0]}, last {missing[-1]})")
-        self._retry(f"backfill of {run_id} on the server", go)
+                raise RuntimeError(f"{len(missing)} of the steps {want[0]}..{want[-1]} are not on the server yet "
+                                   f"(first {missing[0]}, last {missing[-1]})")
+        self._retry(f"rows of {run_id} on the server", go)
 
     def supersede(self, run_id: str, at: int) -> None:
         """SwanLab cannot rename, tag or regroup an existing run: the old run stays as it is; the new run's config

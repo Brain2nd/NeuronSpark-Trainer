@@ -7,7 +7,9 @@ placeholders.
 
 ## Data
 
-* **Tokenizer:** `tokenizer.json` of the Hugging Face repository `openbmb/MiniCPM5-1B`; `</s>` is id 1.
+* **Tokenizer:** `tokenizer.json`, `tokenizer_config.json` and `chat_template.jinja` of the Hugging Face repository
+  `openbmb/MiniCPM5-1B`, side by side; every document is written as `<s> document </s>` (ids 0 and 1), the frame
+  `nstrain data init` reads from those files (the chat template is checked too: it must not write the end token).
 * **Sources:** the 15 corpora in `nstrain/data/sources.py` (Ultra-FineWeb, Ultra-FineWeb-L3, UltraX, UltraData-Math,
   UltraData-Code, UltraData-Stack, InfLLM-V2 long-context data); 1 % of every file's documents (5 % of the InfLLM-V2
   data's) are held out for validation, never trained on.
@@ -36,7 +38,7 @@ placeholders.
 ```bash
 # the trunk's data line
 nstrain data init --work /data/lines/trunk --tokenizer /data/tokenizers/minicpm5/tokenizer.json \
-    --eos-id 1 --cycle-tokens 2e10
+    --cycle-tokens 2e10
 nstrain data calibrate --work /data/lines/trunk
 nstrain data val --work /data/lines/trunk
 

@@ -47,14 +47,18 @@ fails.
   dumps, L3 sub-types; or its files, for a corpus whose files are kinds of data) at its share of the source's tokens,
   taken from the stratum's open files (all of each but the few left open for the next cycles, which give the rest in
   proportion to their sizes) and cut at document ends; a file's documents are
-  shuffled at tokenization and encoded as plain text (a token of the tokenizer's added vocabulary written in a
-  document, e.g. `</s>`, `<param` or `<think>` in code, is its characters, not that token; the exception is a source's
-  own control markers, such as the `<|im_start|>` / `<|im_end|>` of the chats and the `<|fim_...|>` of the
-  fill-in-the-middle code in the InfLLM-V2 data, which encode as those tokens.  Matching added tokens in a text,
-  the default of the `tokenizers` library, encoded about 127 of every million tokens of UltraData-Code L2 and 126 of
-  Stack v3 as control tokens -- `/// <param name=...>` in C#, `#include <functional>` in C++, `"<s>"` in Python strings,
-  `/think` in paths -- and 770 per million in the InfLLM-V2 data, mostly its chat markers; measured over every
-  held-out document of the 15 sources); the trainer reads each
+  shuffled at tokenization, each written in the **frame** of the line's tokenizer, `[bos] document eos` (the
+  tokenizer's own start and end tokens, read from its `tokenizer_config.json`, template and chat templates when the
+  line is created, declared with `nstrain data init --frame` only where those files leave them open:
+  `<s> document </s>` for MiniCPM5's; the frame is recorded in the line's state, in every
+  stream, manifest and held-out index and in every checkpoint, and data or a checkpoint of another frame is refused),
+  and encoded as the tokenizer's own files encode a text, as MiniCPM encodes its own corpora: the string of a token of
+  the tokenizer's added vocabulary written in a document encodes as that token -- the `<|im_start|>` / `<|im_end|>` of
+  the chats and the `<|fim_...|>` of the fill-in-the-middle code in the InfLLM-V2 data, and as well `<param` of
+  `/// <param name=...>` in C#, `<function` of `#include <functional>` in C++, `"<s>"` in Python strings and `/think`
+  in paths (openbmb/InfLLM-V2-data-5B, MiniCPM's pretokenized corpus, holds the token ids of every such string; such
+  tokens are about 127 of every million tokens of UltraData-Code L2, 126 of Stack v3 and 770 of the InfLLM-V2 data,
+  mostly its chat markers, measured over every held-out document of the 15 sources); the trainer reads each
   source's windows of a segment in a random order.  1 % of every file's documents (5 % of the InfLLM-V2 data's; by a hash of their text, the same
   in every line) are held out and never trained on as documents of that source (a text that is also in another
   source, e.g. quoted inside an L3 row, is held out or trained there by that source's own hash); each
@@ -67,17 +71,19 @@ fails.
   `retention32k_frac_gt_0.5`, the fraction of the heads that would keep half of it over 32K tokens at the row's mean
   step; `tau_p50`, `tau_p90`, `tau_max`, the heads' e-fold lengths in tokens at the row's mean step (the row length
   over the row's decay exponent `-A Σ dt`; readable where the retention underflows); `firing`, the mean firing rate;
-  and at the rows' document boundaries (an EOS followed by the next document's first token): `boundaries`, their
+  and at the rows' document boundaries (an end token through the next document's first token: the two tokens, with
+  the start token between them in a frame that has one; a boundary the row cuts off is none): `boundaries`, their
   count, and when it is not 0, `boundary_retention_p50` and `boundary_retention_max`, the median and the slowest head's
-  retention across a boundary (`exp(A (dt_e + dt_e+1))`, what is left of the old document's potential after the new
-  one's first token), `boundary_step_ratio_p50` and `boundary_step_ratio_max`, the heads' mean step over a boundary's
-  two tokens over their mean step elsewhere (well above 1: a head that flushes its compartments at the boundaries).
+  retention across a boundary (`exp(A Σ dt)` over its tokens, what is left of the old document's potential after the
+  new one's first token), `boundary_step_ratio_p50` and `boundary_step_ratio_max`, the heads' mean step over a
+  boundary's tokens over their mean step at the other tokens (neither an end token, a start token nor the token after
+  one; well above 1: a head that flushes its compartments at the boundaries).
   The hippocampal layers are probed on the same rows (`val_<L>/hippocampal/...`, per layer and over the model):
   `decay_tau_p50/p90/max`, the decay channels' e-fold lengths in tokens; `clock_tau_head<h>` (per layer) and
   `clock_tau_p50/max`, the tokens over which a head's pool clock runs one e-fold; `clock_boundary_step_ratio`, the
-  clock's increment over a document boundary over its increment elsewhere; `write_head<h>` (per layer) and
-  `write_p50/max`, the mean write tag of a head; the firing rates `gate_firing`, `ffn_in_firing`, `ffn_gate_firing`,
-  `ffn_up_firing`; the copy arbitration's `copy_pi`, `novelty`, `read_gain`; the PKM read's `pkm_entropy`,
+  clock's mean increment over a document boundary's tokens over its increment at the other tokens; `write_head<h>`
+  (per layer) and `write_p50/max`, the mean write tag of a head; the firing rates `gate_firing`, `ffn_in_firing`,
+  `ffn_gate_firing`, `ffn_up_firing`; the copy arbitration's `copy_pi`, `novelty`, `read_gain`; the PKM read's `pkm_entropy`,
   `pkm_slots_used`, `pkm_gate`; `rope_ext_q_head<h>` / `rope_ext_k_head<h>` (per layer) and `rope_ext_q_p50/max`,
   `rope_ext_k_p50/max`, the share of a head's query / key energy in the RoPE pairs whose wavelength exceeds the
   training row length (against `rope_ext_pairs_frac`, the share of all pairs that are such); `attn_dist_bin<k>`
@@ -89,10 +95,18 @@ fails.
   recomputed from the heads' queries, keys, clocks and induction matches as the pool-read operator defines them, on
   every second validation micro-batch and every fourth long row; `attn_entropy_head<h>` / `attn_entropy_p50/max`,
   the entropy of those weights.  `val_<L>/docpos/bin<k>` is the loss by the target's position in its document (bin
-  0 the first token after an EOS, bin k the tokens 2^(k-1) to 2^k - 1 after it; the tokens of a document the row
-  cuts into are left out, `docpos/tokens_frac` the share counted): what each doubling of a document's context is
-  worth.  On the long rows `val_<P>/dendritic/retention_seg<k>_p50/max` is the retention from the row's first
-  token to the end of segment k, the decay curve of the row's start past the training length.  Every validation
+  0 the document's first token, predicted from the frame's start token (without one, from the end token before it),
+  bin k the tokens 2^(k-1) to 2^k - 1 after
+  it; the tokens of a document the row cuts into are left out, `docpos/tokens_frac` the share of the document tokens
+  and end tokens counted): what each doubling of a document's context is worth.  The start tokens are targets of the
+  training loss too, each predicted from the end token before it: `docpos/start` is their loss, and the main
+  validation's `val_<L>/all/...` the held-out loss over every target (the long rows and the moving average have
+  none), while `val_<L>/<source>`, `/mix` and `/mean` are over a document's tokens and its end token (the same
+  targets in every frame, but for a start token a document's text writes, which a frame with a start token leaves out
+  with the others: the targets are told by their id), as are every row's `train/loss`, `train/ce` and `train/aux`
+  (the step minimises the loss over every target).  On the long rows `val_<P>/dendritic/retention_seg<k>_p50/max`
+  is the retention from the row's first token to the end of segment k, the decay curve of the row's start past the
+  training length.  Every validation
   also summarises the optimizer's state per parameter group (`opt/<group>/param_norm`, `m_norm`, `grad_rms`,
   `update_norm`, `update_ratio`: the size of the step AdamW takes next over the weights' norm) and per layer
   (`opt/layer<NN>/param_norm`, `update_norm`, `update_ratio`; the other parts of the model by name).  With `ema`
@@ -133,7 +147,7 @@ fails.
 
 ```bash
 # a data line (trunk): pinned revisions, calibration, held-out streams
-nstrain data init --work /data/lines/trunk --eos-id 1 --cycle-tokens 2e10
+nstrain data init --work /data/lines/trunk --cycle-tokens 2e10
 nstrain data val --work /data/lines/trunk
 
 # a training line from a model preset (ns-2b, ns-4b, ns-1p3b, tiny-32k)
@@ -202,7 +216,11 @@ start.  The schedule only grows at its end.
 * **SwanLab.** One run per line on SwanLab Cloud (reachable from mainland China and from outside it); a resumed line
   continues its run (the replayed updates are compared with the server's copy; updates the server never received
   before a crash are sent again from the checkpoint, so the curve has no hole), a rollback starts a new run backfilled
-  from the old one, a branch starts a new run backfilled from its parent.  Until 2026-12-05 the trainer logged to
+  from the old one, a branch starts a new run backfilled from its parent; a branch that is its parent continued in
+  another form (`continue_parent` in `run.json`: a change of frame) goes on in the parent's run after the fork update
+  (the rows of the parent's checkpoints that the server never received are sent first; `CONTINUED.json` in the
+  parent's run directory then keeps the parent from training again).  Every resume gives the run's configuration
+  again.  Until 2026-12-05 the trainer logged to
   Weights & Biases (not reachable from mainland China); the runs logged there stay on W&B as they were, e.g. the 2B
   trunk's first 31.5B tokens at https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf, which continues
   on SwanLab under the same run id (https://swanlab.cn/@Brain2nd/ns-pretrain/runs/3wyvdeuf).  A line logged to W&B
@@ -265,7 +283,7 @@ supervisor ends (under a systemd service, the service's end may stop it: the nex
 commit, checked file by file after it; then the repository's history is squashed and the files it held before and
 no longer holds (the checkpoint before, the streams of released cycles) are deleted, so it holds one copy of one state.
 A checkpoint that fails its hash check is not uploaded; a repository that holds another line's backup or files no
-backup wrote is refused.  A request to the Hub that gets no byte for 10 min fails (the client sets no timeout of its
+backup wrote is refused (a line with `continue_parent` replaces its parent's backup in the parent's repository).  A request to the Hub that gets no byte for 10 min fails (the client sets no timeout of its
 own: a stalled connection would hold the upload, and every later one, for good).  A failed upload is started again
 after 60 s, doubling to 30 min; three failures in a row are an event.  `nstrain status` shows what the repository
 holds.  The key is sent to huggingface.co only.
