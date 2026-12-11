@@ -80,7 +80,7 @@ def preflight(cfg: C.RunConfig) -> List[str]:
     set)."""
     from nstrain.data import frame as F
     from nstrain.data.batches import val_rows
-    from nstrain.data.sources import SOURCES
+    from nstrain.data.sources import SOURCES, unmark_of
     from nstrain.data.tokenize import TEXT
     from nstrain.data.work import Work
     from nstrain.probes import METRICS_VERSION
@@ -152,6 +152,10 @@ def preflight(cfg: C.RunConfig) -> List[str]:
             problems.append(f"held-out rows of {s} hold their documents in the frame {F.describe(idx.get('frame'))}, "
                             f"the data line writes {F.describe(st['frame'])}: rebuild them (`nstrain data val --work "
                             f"{cfg.val_work}` remakes an index of another frame)")
+        if idx.get("unmark") != unmark_of(s):
+            problems.append(f"held-out documents of {s} were cut out of their rows by the rule {idx.get('unmark')!r}, "
+                            f"the data line cuts by {unmark_of(s)!r}: rebuild them (`nstrain data val --work "
+                            f"{cfg.val_work}` remakes an index of another rule)")
     # Every held-out directory read as the trainer reads it, in the line's frame, once the recipe's rows are right (a
     # problem named above is not named again); a directory's problem is named once over the lengths.
     seen = set()

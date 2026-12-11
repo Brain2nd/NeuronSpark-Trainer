@@ -76,8 +76,8 @@ the share of the targets that are a document's tokens or its end token counted).
 doubling of the context it has of a document.  In a frame with a start token the start tokens are targets too, each
 predicted from the end token before it; they are in no bin: ``val_<L>/docpos/start`` is their mean cross entropy and
 ``val_<L>/docpos/start_frac`` their share of the rows' targets.  A start token is a target equal to the frame's start
-token, as the held-out loss and the training loss count them (a "<s>" a document's text writes, which encodes as
-that token, is one too; an end token a text writes is followed by the text's next token, a target in its bin).
+token (a "<s>" a document's text writes, which encodes as that token, is one too; an end token a text writes is
+followed by the text's next token, a target in its bin).
 """
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ DOCPOS_BINS = 17                     # position-in-document bins: 0 the document
 # optimizer_metrics and what they measure); run.json ``metrics`` names the set a line records, and a trainer of another
 # version does not start that line (nstrain.checks.preflight): the set of a line is decided before it starts, not
 # patched along the way
-METRICS_VERSION = "2026-12-09"
+METRICS_VERSION = "2026-12-11"
 
 RETENTION_SLOW = 0.9                 # a head keeping more than this over the row is a slow-leak head
 RETENTION_TAIL = 0.5                 # the heads keeping more than this over the row: the tail below the slow-leak ones

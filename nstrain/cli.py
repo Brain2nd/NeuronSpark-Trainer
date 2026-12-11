@@ -187,7 +187,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--workspace", help="the SwanLab workspace (default: the account's own)")
     p.add_argument("--key-file", help="a file with the line's SwanLab API key (default: the host's login)")
     p.add_argument("--public", action="store_true", help="the project public (when the import creates it)")
-    p = sub.add_parser("rollback", help="continue the line from an earlier checkpoint as a new SwanLab run")
+    p = sub.add_parser("rollback", help="continue the line from an earlier checkpoint (a branch: or start it from its "
+                                        "fork point again) as a new SwanLab run")
     p.add_argument("run")
     p.add_argument("--to", type=int, required=True)
     p.add_argument("--force", action="store_true", help="also move checkpoints that are fork points of branches")

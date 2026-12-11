@@ -9,7 +9,7 @@ listing on 2026-10-21; token counts come from the calibration (``nstrain data ca
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -22,9 +22,9 @@ class Source:
     note: str = ""
     fields: Tuple[str, ...] = ()        # several text columns joined with blank lines (e.g. the four-part code L3)
     markers: Tuple[str, str] = ("", "")  # literal begin / end markers around each row's text: the corpus's framing,
-                                         # removed (the frame's tokens are written around each document by
-                                         # tokenization; a "</s>" written inside the text encodes as that token, as
-                                         # in MiniCPM's own data: nstrain.data.tokenize)
+                                         # removed with what UNMARK cuts off (the frame's tokens are written around
+                                         # each document by tokenization; a "</s>" written inside the text encodes
+                                         # as that token, as in MiniCPM's own data: nstrain.data.tokenize)
     holdout: float = 0.01               # share of the documents held out for validation (never trained on)
     file_strata: bool = False           # every file is its own stratum (a corpus whose files are kinds of data)
 
@@ -68,3 +68,10 @@ SOURCES: Dict[str, Source] = {
                        "MiniCPM4's thought / tool-call markers) and ~0.1 % fill-in-the-middle code (<|fim_...|>)",
                        markers=("<s>", "</s>"), holdout=0.05, file_strata=True),
 }
+
+
+def unmark_of(name: str) -> Optional[str]:
+    """The rule the rows of source ``name`` are cut by (nstrain.data.tokenize.UNMARK; None: a source without markers,
+    or one this nstrain does not know), as its streams' metas and its held-out index record it ("unmark")."""
+    from nstrain.data.tokenize import unmark_rule
+    return unmark_rule(SOURCES[name].markers) if name in SOURCES else None

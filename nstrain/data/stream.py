@@ -26,6 +26,7 @@ from typing import Dict, Iterator, List, Tuple
 import numpy as np
 
 from nstrain.data import frame as F
+from nstrain.data.sources import unmark_of
 from nstrain.data.tokenize import TEXT
 from nstrain.data.work import FORMAT
 from nstrain.data.work import ORDER as ORDER_FORMAT     # (pieces per segment, windows in a random order)
@@ -76,7 +77,14 @@ class CycleStream:
         other = sorted({str(p.get("text")) for ps in self.m["sources"].values() for p in ps} - {TEXT})
         if other:                                                    # (and is encoded as the data line encodes)
             raise RuntimeError(f"manifest {manifest}: pieces of the text modes {other}, this reader reads {TEXT!r} "
-                               "(nstrain.data.tokenize)")
+                               "(nstrain.data.tokenize): the line's data is of another encoding (a new data line, "
+                               "`nstrain data init`)")
+        cut = sorted({f"{s}: {p.get('unmark')!r}" for s, ps in self.m["sources"].items() for p in ps
+                      if p.get("unmark") != unmark_of(s)})
+        if cut:                                                      # (a marked source's documents cut out of its
+            raise RuntimeError(f"manifest {manifest}: pieces cut out of their rows by another rule than the line's "
+                               f"({', '.join(cut)}; nstrain.data.tokenize.UNMARK): the line's data is of another "
+                               "encoding (a new data line, `nstrain data init`)")  # rows as the line cuts them)
         self.names = sorted(self.m["sources"])
         nseg = len(self.m["segments"])
         self.readers = {(j, s): _SourceReader([p for p in self.m["sources"][s] if p["segment"] == j])

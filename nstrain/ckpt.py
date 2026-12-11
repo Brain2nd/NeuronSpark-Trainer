@@ -149,6 +149,13 @@ class Checkpoints:
         os.replace(lt, self.root / "latest")
         _fsync(self.root)
 
+    def _clear_latest(self) -> None:
+        """No checkpoint named: the line starts from its fork point again (a rollback to it, nstrain.ops.rollback)."""
+        p = self.root / "latest"
+        if p.exists():
+            p.unlink()
+            _fsync(self.root)
+
     def keep(self, update: int) -> None:
         """Mark the checkpoint of ``update`` kept (retention never removes it); trainer.json is rewritten atomically
         (it is not among the hashed files)."""

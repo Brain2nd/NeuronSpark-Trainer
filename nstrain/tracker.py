@@ -15,11 +15,12 @@ SwanLab Cloud (swanlab.cn) is reachable from mainland China and from outside it.
   another form -- a change of frame, nstrain.data.frame): no new run; the branch's rows go on in the parent's run after
   the fork update (:meth:`continue_run`: the server must hold no step above it), and the run's config becomes the
   branch's with ``continues`` (the parent line, the fork update and tokens, the parent's settings).
-* Rollback (continuing from an earlier checkpoint on purpose, with different results): a new run of the same name,
-  backfilled from the old run's server history up to S (every step, checked: :meth:`history`), with
-  ``rollback_of`` / ``rollback_step`` in its config.  SwanLab cannot rename, tag or regroup an existing run (neither
-  its SDK nor its API has a setter, and a resume ignores a new name), so the old run is left as it is
-  (:meth:`supersede` says so); nothing is deleted.
+* Rollback (continuing from an earlier checkpoint on purpose, with different results; a branch's, from its fork point
+  too): a new run of the old run's name (:meth:`name_of`; a continuation's run has its parent's), backfilled from the
+  old run's server history up to S (every step, checked: :meth:`history`), with ``rollback_of`` / ``rollback_step``
+  in its config, and ``continues`` when the line is a continuation (its rows up to the fork are still the parent's).
+  SwanLab cannot rename, tag or regroup an existing run (neither its SDK nor its API has a setter, and a resume
+  ignores a new name), so the old run is left as it is (:meth:`supersede` says so); nothing is deleted.
 * Branch: a new run, backfilled from the parent run's server history up to the fork update; ``parent_run`` /
   ``parent_step`` in its config.
 * The run of a line is recorded in ``<ckpt_root>/tracker_run.json`` (:class:`RunRecord`) as soon as it is created, with
@@ -212,12 +213,17 @@ class Tracker:
         """A run id (8 lowercase letters and digits), chosen before the run is created."""
         return "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))
 
-    def create(self, run_id: str, extra_config: Optional[dict] = None) -> str:
-        """The run ``run_id`` of this line's name (``extra_config`` added to its config): created, or continued when a
-        crash came after its creation (the id is recorded before this call, so a run is never created twice)."""
-        self.run = self._init(id=run_id, resume="allow", name=self.name,
+    def create(self, run_id: str, extra_config: Optional[dict] = None, name: Optional[str] = None) -> str:
+        """The run ``run_id`` of this line's name (``name``: that name instead; ``extra_config`` added to its config):
+        created, or continued when a crash came after its creation (the id is recorded before this call, so a run is
+        never created twice)."""
+        self.run = self._init(id=run_id, resume="allow", name=name or self.name,
                               config=dict(self.config, **(extra_config or {})))
         return self.run.id
+
+    def name_of(self, run_id: str) -> str:
+        """The name of the run ``run_id`` on the server."""
+        return self._retry(f"name of {run_id}", lambda: self._api().run(self._path(run_id)).name)
 
     def resume(self, run_id: str, ckpt_step: int, extra_config: Optional[dict] = None) -> str:
         """Continue ``run_id`` with this line's config (``extra_config`` added: the entries of the run's origin, as at

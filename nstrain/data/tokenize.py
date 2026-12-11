@@ -13,17 +13,23 @@ string (openbmb/InfLLM-V2-data-5B, MiniCPM's pretokenized corpus, holds the toke
 7.19 million documents write "</s>" in their text).  A document whose text writes a token of the frame holds that
 token inside it, besides the frame's own tokens written around it; the stream counts them (``frame_in_text``) and is
 checked against the count.  A source's literal row markers (``markers``, e.g. "<s>" / "</s>" around each row) are
-removed first: they are the corpus's framing written as text; the stream's frame is written as tokens.
+removed first: they are the corpus's framing written as text; the stream's frame is written as tokens.  What is cut
+off with them (UNMARK): the whitespace outside the markers and the one space a row writes after its start marker (the
+corpus's rows are MiniCPM's token ids decoded, and that space is the SentencePiece dummy prefix of a document's first
+piece, not a character of the document); every other character is the document's, the whitespace at its end too (the
+row's token ids hold it).  A document cut out so is the text MiniCPM's own tokenizer decodes from the row's token ids
+between its start and end tokens.
 
 Held-out documents: a document whose text hashes below ``holdout["share"]`` (blake2b of ``holdout["salt"]`` and the
-text; the same in every file, revision, epoch and line) is validation data.  A training stream (``keep`` "train")
+text -- of a marked source's document, the text without the whitespace at its two ends --; the same in every file,
+revision, epoch and line) is validation data.  A training stream (``keep`` "train")
 leaves it out; a validation stream (``keep`` "val") holds only such documents -- of the whole file, shuffled, then
 the first ones up to ``max_tokens``.
 
 Output per input file: ``<out>.bin`` (uint32 tokens) and ``<out>.json`` (provenance: repo / path / revision / epoch /
-doc_seed, text mode, frame; tokens, documents, text bytes, added tokens in the encoded texts, the frame's tokens in
-the written documents' texts, blake2b of the .bin, seconds), both fsynced before the file's download is deleted: a
-crash of the host leaves a stream whole or absent.  The tokenizer is a ``tokenizer.json`` (Hugging Face
+doc_seed, text mode, frame, unmarking rule; tokens, documents, text bytes, added tokens in the encoded texts, the
+frame's tokens in the written documents' texts, blake2b of the .bin, seconds), both fsynced before the file's download
+is deleted: a crash of the host leaves a stream whole or absent.  The tokenizer is a ``tokenizer.json`` (Hugging Face
 ``tokenizers``, batch encoding on RAYON threads; deterministic for a given tokenizer file and library version).
 """
 from __future__ import annotations
@@ -34,9 +40,13 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Sequence
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 TEXT = "added-tokens-as-tokens"  # how documents are encoded (in every stream's meta and validation index; see above)
+UNMARK = "markers-and-dummy-prefix"  # what is cut off a marked source's rows (_unmark): "unmark" in the meta of its
+                                     # streams and in its held-out index (null for a source without markers); a stream
+                                     # or index of another rule is made again (none recorded: before 2026-12-11 the
+                                     # whitespace at both ends of the document was cut off too)
 _TOK = {}
 
 
@@ -90,14 +100,24 @@ def seed_words(text: str) -> list:
     return [int.from_bytes(d[i:i + 4], "little") for i in range(0, 16, 4)]
 
 
-def _unmark(t: str, markers: Sequence[str]) -> str:
+def unmark_rule(markers: Sequence[str]) -> Optional[str]:
+    """The rule a source's rows are cut by (recorded as "unmark"): UNMARK for a source with markers, else None."""
+    return UNMARK if any(markers) else None
+
+
+def _unmark(t: str, markers: Sequence[str]) -> Tuple[str, str]:
+    """A marked row -> (its document, the document's held-out key): see UNMARK in the module documentation.  The key
+    is the document without the whitespace at its two ends (the held-out split of the source as drawn before
+    UNMARK)."""
     begin, end = markers
-    t = t.strip()
-    if begin and t.startswith(begin):
-        t = t[len(begin):]
-    if end and t.endswith(end):
-        t = t[:-len(end)]
-    return t.strip()
+    doc = t
+    if begin and doc.lstrip().startswith(begin):
+        doc = doc.lstrip()[len(begin):]
+        if doc.startswith(" "):                                      # the dummy prefix of its first piece
+            doc = doc[1:]
+    if end and doc.rstrip().endswith(end):
+        doc = doc.rstrip()[:-len(end)]
+    return doc, doc.strip()
 
 
 def held(text: str, holdout: dict) -> bool:
@@ -132,12 +152,10 @@ def tokenize_file(path: str, fields: Sequence[str], tokenizer_json: str, frame: 
         n_bytes = n_other = 0
         with open(raw, "wb") as f:
             for texts in _texts(src, fields, batch_rows):
-                if any(markers):
-                    texts = [_unmark(t, markers) for t in texts]
-                texts = [t for t in texts if t]
-                mine = [t for t in texts if held(t, holdout) == (keep == "val")]
-                n_other += len(texts) - len(mine)
-                texts = mine
+                docs = [_unmark(t, markers) for t in texts] if any(markers) else [(t, t) for t in texts]
+                docs = [(d, k) for d, k in docs if k]                # (document, held-out key); empty ones dropped
+                texts = [d for d, k in docs if held(k, holdout) == (keep == "val")]
+                n_other += len(docs) - len(texts)
                 if not texts:
                     continue
                 parts = []
@@ -189,6 +207,7 @@ def tokenize_file(path: str, fields: Sequence[str], tokenizer_json: str, frame: 
                 x.unlink()
         raise
     meta = dict(provenance, doc_seed=doc_seed, keep=keep, holdout=holdout, text=TEXT, frame=frame,
+                unmark=unmark_rule(markers),
                 file_bytes=src.stat().st_size, tokens=n_tok, tokens_before_cap=all_tokens, docs=n_doc,
                 other_docs=n_other, text_bytes=n_bytes, added_in_text=n_added,
                 frame_in_text={str(i): n for i, n in in_text.items()}, blake2b=digest.hexdigest(),

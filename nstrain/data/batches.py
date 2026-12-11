@@ -28,6 +28,7 @@ import torch
 
 from nstrain import batch as batches
 from nstrain.data import frame as F
+from nstrain.data.sources import unmark_of
 from nstrain.data.stream import CycleStream
 from nstrain.data.tokenize import TEXT
 
@@ -295,6 +296,10 @@ def val_rows(work: str, seq_len: int, rows: int, unit: int = 1,
             raise RuntimeError(f"{d.name}: the held-out rows hold their documents in the frame "
                                f"{F.describe(index.get('frame'))}, the data line writes {F.describe(frame)}: rebuild "
                                f"them (`nstrain data val --work {work} --sources {d.name}`)")
+        if index.get("unmark") != unmark_of(d.name):
+            raise RuntimeError(f"{d.name}: the held-out documents were cut out of their rows by the rule "
+                               f"{index.get('unmark')!r}, the data line cuts by {unmark_of(d.name)!r}: rebuild them "
+                               f"(`nstrain data val --work {work} --sources {d.name}`)")
         strata = []
         for t in index["strata"]:
             n = max(unit, int(round(rows * t["share"] / unit)) * unit)

@@ -99,12 +99,11 @@ fails.
   bin k the tokens 2^(k-1) to 2^k - 1 after
   it; the tokens of a document the row cuts into are left out, `docpos/tokens_frac` the share of the document tokens
   and end tokens counted): what each doubling of a document's context is worth.  The start tokens are targets of the
-  training loss too, each predicted from the end token before it: `docpos/start` is their loss, and the main
-  validation's `val_<L>/all/...` the held-out loss over every target (the long rows and the moving average have
-  none), while `val_<L>/<source>`, `/mix` and `/mean` are over a document's tokens and its end token (the same
-  targets in every frame, but for a start token a document's text writes, which a frame with a start token leaves out
-  with the others: the targets are told by their id), as are every row's `train/loss`, `train/ce` and `train/aux`
-  (the step minimises the loss over every target).  On the long rows `val_<P>/dendritic/retention_seg<k>_p50/max`
+  training loss too, each predicted from the end token before it, and every loss the trainer reports counts them as
+  the step does: every row's `train/loss`, `train/ce` and `train/aux` are the loss the step minimises, and
+  `val_<L>/<source>`, `/mix` and `/mean` (the long rows' and the moving average's too) the held-out loss over every
+  target; `docpos/start` is the start tokens' own loss and `docpos/start_frac` their share of the targets.  On the
+  long rows `val_<P>/dendritic/retention_seg<k>_p50/max`
   is the retention from the row's first token to the end of segment k, the decay curve of the row's start past the
   training length.  Every validation
   also summarises the optimizer's state per parameter group (`opt/<group>/param_norm`, `m_norm`, `grad_rms`,
@@ -172,7 +171,8 @@ nstrain stop runs/trunk --at-cycle-end 1
 nstrain branch runs/b1 --from runs/trunk --at-cycle 1 --plan decay:10e9,long:2e9 --data /data/lines/b1
 nstrain run runs/b1
 
-# continue from an earlier checkpoint as a new SwanLab run (its config names the run it supersedes)
+# continue from an earlier checkpoint as a new SwanLab run (its config names the run it supersedes); a branch's
+# fork update starts the branch from its fork point again
 nstrain rollback runs/trunk --to 30000
 nstrain run runs/trunk
 
@@ -215,11 +215,12 @@ start.  The schedule only grows at its end.
   atomically.  Each cycle end, each change of sequence length and the start of a line are kept checkpoints.
 * **SwanLab.** One run per line on SwanLab Cloud (reachable from mainland China and from outside it); a resumed line
   continues its run (the replayed updates are compared with the server's copy; updates the server never received
-  before a crash are sent again from the checkpoint, so the curve has no hole), a rollback starts a new run backfilled
-  from the old one, a branch starts a new run backfilled from its parent; a branch that is its parent continued in
-  another form (`continue_parent` in `run.json`: a change of frame) goes on in the parent's run after the fork update
-  (the rows of the parent's checkpoints that the server never received are sent first; `CONTINUED.json` in the
-  parent's run directory then keeps the parent from training again).  Every resume gives the run's configuration
+  before a crash are sent again from the checkpoint, so the curve has no hole), a rollback starts a new run of the old
+  run's name backfilled from it, a branch starts a new run backfilled from its parent; a branch that is its parent
+  continued in another form (`continue_parent` in `run.json`: a change of frame) goes on in the parent's run after the
+  fork update (the rows of the parent's checkpoints that the server never received are sent first; `CONTINUED.json` in
+  the parent's run directory then keeps the parent from training again; a rollback of it, to its fork point too, keeps
+  `continues` in the new run's config and names the new run in `CONTINUED.json`).  Every resume gives the run's configuration
   again.  Until 2026-12-05 the trainer logged to
   Weights & Biases (not reachable from mainland China); the runs logged there stay on W&B as they were, e.g. the 2B
   trunk's first 31.5B tokens at https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf, which continues

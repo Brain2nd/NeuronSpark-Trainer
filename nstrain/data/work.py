@@ -81,7 +81,7 @@ from typing import Dict, List, Optional, Tuple
 
 from nstrain.data import frame as F
 from nstrain.data import hf, mixture
-from nstrain.data.sources import SOURCES
+from nstrain.data.sources import SOURCES, unmark_of
 from nstrain.data.tokenize import TEXT
 
 PROV_KEYS = ("repo", "path", "revision", "epoch", "doc_seed", "tokens", "blake2b")
@@ -91,7 +91,9 @@ FORMAT = 5                       # state.json and manifest layout (strata, pool,
                                  # as that token: nstrain.data.tokenize.TEXT;
                                  # every document in the line's frame, recorded with the state, every stream, open
                                  # file, manifest and held-out index: nstrain.data.frame; a manifest's start_token
-                                 # counts the tokens of the lines the line was forked from)
+                                 # counts the tokens of the lines the line was forked from; a marked source's
+                                 # documents cut out of its rows by nstrain.data.tokenize.UNMARK, recorded likewise
+                                 # as "unmark")
 HOLDOUT_SALT = "nstrain-holdout-v1"   # with each source's share: the held-out documents of every line (tokenize.held)
 VAL_FILES = 16                   # files a stratum's held-out documents come from (at most)
 VAL_KEEP_TOKENS = 4 << 20        # held-out tokens kept per validation file (documents shuffled)
@@ -118,6 +120,17 @@ def _write_atomic(path: Path, text: str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _encodings_other(pieces: Dict[str, List[dict]]) -> str:
+    """The pieces (per source: streams, open files, manifest pieces) encoded otherwise than this nstrain encodes their
+    source -- another text mode (nstrain.data.tokenize.TEXT) or another unmarking rule (``unmark_of``) -- described
+    per source; "" when there is none."""
+    bad = sorted({f"{s}: text mode {p.get('text')!r}, unmarking rule {p.get('unmark')!r}" for s, ps in pieces.items()
+                  for p in ps if p.get("text") != TEXT or p.get("unmark") != unmark_of(s)})
+    if not bad:
+        return ""
+    return "; ".join(bad) + f"; this nstrain encodes with text mode {TEXT!r} and the rules of unmark_of"
 
 
 def _temporaries(d: Path) -> List[Path]:
@@ -334,17 +347,18 @@ class Work:
             raise RuntimeError("entries must start after the last entry")
         e = mixture.entry(recipe, from_token)
 
-        def current(s: str) -> bool:                                 # held-out rows, of the text mode and the
-            idx = self.root / "val" / s / "index.json"               # line's frame
+        def current(s: str) -> bool:                                 # held-out rows, of the text mode, the line's
+            idx = self.root / "val" / s / "index.json"               # frame and the source's unmarking rule
             if not idx.exists():
                 return False
             index = json.loads(idx.read_text())
-            return index.get("text") == TEXT and F.same(index.get("frame"), st["frame"])
+            return (index.get("text") == TEXT and F.same(index.get("frame"), st["frame"])
+                    and index.get("unmark") == unmark_of(s))
         held = [s for s in e["weights"] if not current(s)]
         if (self.root / "val").exists() and held:
             raise RuntimeError(f"recipe {recipe}: no held-out rows of {held} in {self.root / 'val'}, or of another "
-                               f"text mode or frame (`nstrain data val --sources {' '.join(held)}` first: the trainer "
-                               "validates every source of its recipe)")
+                               f"text mode, frame or unmarking rule (`nstrain data val --sources {' '.join(held)}` "
+                               "first: the trainer validates every source of its recipe)")
         st["schedule"].append(e)
         self.save(st)
         return st
@@ -476,7 +490,7 @@ class Work:
                 meta = None
             prov = {"path": f["path"], "revision": st["revisions"][SOURCES[s].repo], "epoch": f.get("epoch", 0),
                     "doc_seed": self.doc_seed(st, s, f), "holdout": self.holdout(s),
-                    "text": TEXT, "frame": st["frame"]}
+                    "text": TEXT, "frame": st["frame"], "unmark": unmark_of(s)}
             b = Path(str(prefix) + ".bin")
             if (meta is not None and b.exists() and b.stat().st_size == 4 * meta.get("tokens", -1)
                     and all(meta.get(k) == v for k, v in prov.items())):
@@ -555,7 +569,7 @@ class Work:
     @staticmethod
     def _piece(meta: dict, start: int, count: int, stratum: str) -> dict:
         return dict({k: meta[k] for k in PROV_KEYS}, bin=meta["bin"], start=start, count=count, stratum=stratum,
-                    text=meta["text"], frame=meta["frame"])
+                    text=meta["text"], frame=meta["frame"], unmark=meta.get("unmark"))
 
     # ---------------------------------------------------------------- calibration / validation
     def calibrate(self, names: List[str], dl_workers: int = 8, tok_workers: int = 8, rayon: int = 8) -> Dict:
@@ -598,9 +612,10 @@ class Work:
         plan, got, held = {}, {}, {}
         for n in names:
             idx = self.root / "val" / n / "index.json"
-            if idx.exists():                                         # (an index of another text mode or frame is
-                index = json.loads(idx.read_text())                  # remade)
-                if index.get("text") == TEXT and F.same(index.get("frame"), st["frame"]):
+            if idx.exists():                                         # (an index of another text mode, frame or
+                index = json.loads(idx.read_text())                  # unmarking rule is remade)
+                if (index.get("text") == TEXT and F.same(index.get("frame"), st["frame"])
+                        and index.get("unmark") == unmark_of(n)):
                     continue
             by = self.strata(st, n)
             size = {t: float(sum(f["size"] for f in fs)) / self.bpt(st, n, t) for t, fs in by.items()}
@@ -638,7 +653,7 @@ class Work:
                           "blake2b": m["blake2b"]} for f in held[(n, t)] for m in [got[(n, f["path"])]] if m["tokens"]]
                 items.append({"stratum": t, "share": size[t] / sum(size.values()), "files": files})
             index = {"source": n, "revision": st["revisions"][SOURCES[n].repo], "holdout": self.holdout(n),
-                     "text": TEXT, "frame": st["frame"], "strata": items}
+                     "text": TEXT, "frame": st["frame"], "unmark": unmark_of(n), "strata": items}
             _write_atomic(self.root / "val" / n / "index.json", json.dumps(index, indent=1))
         self.save(st)
         return {n: m for (n, _), m in got.items()}
@@ -691,6 +706,11 @@ class Work:
                                        f"the frame {F.describe(p.get('frame'))}, the line writes "
                                        f"{F.describe(st['frame'])}: the line's open files are of another frame (a new "
                                        "data line, `nstrain data init`)")
+                if p.get("unmark") != unmark_of(s):
+                    raise RuntimeError(f"the open file {p['path']} of {s} (epoch {p['epoch']}) was cut out of its rows "
+                                       f"by the rule {p.get('unmark')!r}, the line cuts by {unmark_of(s)!r}: the "
+                                       "line's open files are of another encoding (a new data line, `nstrain data "
+                                       "init`)")
         inflight = st.get("inflight") or {}
         if inflight and inflight.get("cycle") != k:
             raise RuntimeError(f"cycle {inflight.get('cycle')} was being prepared; finish it first")
@@ -885,6 +905,11 @@ class Work:
         if snap.get("format") != FORMAT:                             # (the open files continue as they are)
             raise RuntimeError(f"{parent}: its cycle {k} was prepared in data line format {snap.get('format', 1)}; a "
                                f"fork continues the parent's open files and needs format {FORMAT}")
+        other = _encodings_other(snap["pool"])                       # (as the line's own reading of them would)
+        if other:
+            raise RuntimeError(f"{parent}: its open files after cycle {k} are encoded otherwise than this nstrain "
+                               f"encodes them ({other}): a fork continues the parent's open files (a new data line, "
+                               "`nstrain data init`)")
         self.root.mkdir(parents=True, exist_ok=True)
         st = dict(snap, line=line, total_tokens=total, cycle_tokens=cycle_tokens, schedule=schedule, cycles={},
                   parent={"root": str(parent), "line": snap["line"], "cycle": k,
@@ -988,6 +1013,11 @@ class Work:
             raise RuntimeError(f"the manifest of cycle {k} is of data line format {man.get('format', 1)} with its "
                                f"documents in the frame {F.describe(man.get('frame'))}; the line is of format "
                                f"{FORMAT} and writes {F.describe(st['frame'])}")
+        other = _encodings_other(man["sources"])
+        if other:
+            raise RuntimeError(f"the manifest of cycle {k} holds pieces encoded otherwise than this nstrain encodes "
+                               f"them ({other}): their streams cannot be made again as they were (a new data line, "
+                               "`nstrain data init`)")
         cdir = self.cycle_dir(k)
         if cdir.exists():                                            # writers of a crashed or aborted fetch
             if (cdir / "manifest.json").exists():

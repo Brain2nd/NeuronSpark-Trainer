@@ -202,7 +202,9 @@ def check(run) -> List[str]:
         problems += start_problems(cfg, json.loads((src / "trainer.json").read_text()), st, forking=latest is None)
     if (cfg.run_dir / "rollback.json").exists():
         m = json.loads((cfg.run_dir / "rollback.json").read_text())
-        if latest is None or latest.name != f"u{int(m['to']):08d}":
+        at = f"u{int(m['to']):08d}"
+        to_fork = latest is None and cfg.fork_from is not None and Path(cfg.fork_from).name == at
+        if not to_fork and (latest is None or latest.name != at):
             problems.append(f"rollback.json names update {m['to']}, latest is {latest}: run `nstrain rollback` again")
     return problems
 
@@ -234,6 +236,11 @@ def stop(run, now: bool = False, at_cycle_end: Optional[int] = None) -> str:
 
 # ---------------------------------------------------------------------- rollback
 def rollback(run, to: int, force: bool = False) -> str:
+    """The line continues from its checkpoint of update ``to`` -- or, a branch's fork update when the line holds no
+    checkpoint of it, starts from its fork point again (its own cycle 0) -- as a new SwanLab run superseding the
+    line's run (rollback.json, read by the trainer's next start, nstrain.trainer): ``latest`` names the target (none
+    for the fork), the line's later checkpoints are set aside (rolled-back-<time>/, removed once the line has moved
+    on), the data line's cycle in training is the target's.  Offline only."""
     cfg = C.load(run)
     with ExitStack() as held:
         for lock in ("supervisor.lock", "trainer.lock"):             # offline only
@@ -252,11 +259,16 @@ def rollback(run, to: int, force: bool = False) -> str:
                                "held); the rollback would move its progress: stop that line first") from None
         ck = Checkpoints(cfg.ckpt_dir)
         target = cfg.ckpt_dir / f"u{to:08d}"
+        fork = Path(cfg.fork_from) if cfg.fork_from else None
+        to_fork = fork is not None and fork.name == target.name and not (target / "trainer.json").exists()
+        if to_fork:                                                  # the branch starts from its fork point again
+            target = fork
         marker = cfg.run_dir / "rollback.json"
         pending = json.loads(marker.read_text()) if marker.exists() else None
         if not (target / "trainer.json").exists():
             raise FileNotFoundError(f"{target}: no complete checkpoint of update {to} "
-                                    f"(have {[d.name for d in ck.complete()]})")
+                                    f"(have {[d.name for d in ck.complete()]}"
+                                    + (f"; the fork point {fork.name})" if fork is not None else ")"))
         meta = Checkpoints.verify(target)
         latest = ck.latest()
         if pending is None or int(pending["to"]) != to:
@@ -277,7 +289,10 @@ def rollback(run, to: int, force: bool = False) -> str:
             raise RuntimeError(f"{cfg.name}: checkpoints after update {to} are fork points of branches {hit}; "
                                "--force moves them anyway (those branches can then not start from them)")
         _write_atomic(marker, json.dumps(pending))                   # 1. what this rollback is
-        ck._point_latest(target.name)                                # 2. the line continues from the target
+        if to_fork:
+            ck._clear_latest()                                       # 2. the line starts from its fork point
+        else:
+            ck._point_latest(target.name)                            # 2. the line continues from the target
         if later:                                                    # 3. the later checkpoints set aside
             stamp = time.strftime('%Y%m%dT%H%M%S', time.gmtime())
             moved, n = cfg.ckpt_dir / f"rolled-back-{stamp}", 1
@@ -286,9 +301,11 @@ def rollback(run, to: int, force: bool = False) -> str:
             moved.mkdir()
             for d in later:
                 os.replace(d, moved / d.name)
-        w = Work(cfg.data_work)                                      # 4. the data: the target's cycle in training
+        cycle = 0 if to_fork else int(meta["data"]["cycle"])         # 4. the data: the target's cycle in training
+        w = Work(cfg.data_work)                                      # (from the fork point: the line's first)
         with w.lock():
-            _write_atomic(w.root / "progress.json", json.dumps({"cycle": int(meta["data"]["cycle"]), "done": False}))
-    return (f"{cfg.name}: latest -> {target.name}" + (f"; {len(later)} later checkpoints set aside" if later else "")
-            + f"; cycle {meta['data']['cycle']} in training; the next start continues as a new SwanLab run superseding "
+            _write_atomic(w.root / "progress.json", json.dumps({"cycle": cycle, "done": False}))
+    return ((f"{cfg.name}: starts from its fork point {target} again" if to_fork else
+             f"{cfg.name}: latest -> {target.name}") + (f"; {len(later)} later checkpoints set aside" if later else "")
+            + f"; cycle {cycle} in training; the next start continues as a new SwanLab run superseding "
               f"{pending['source_run']}")

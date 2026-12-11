@@ -16,7 +16,7 @@ The line's run directory (see nstrain.config for run.json)::
     swanlab/            the SwanLab client's local files (those of runs that finished cleanly are removed at the next
                         start)
     rollback.json       written by `nstrain rollback`: this start continues as a new SwanLab run (removed once it
-                        exists)
+                        exists), from the checkpoint ``latest`` names or, with none, from the fork point
 
 Every update's row (SwanLab, run.log every ``print_every``) holds what the step computes anyway: the loss terms, the
 gradient norm, the groups' and the layers' (``param_bucket``), the rate, the weight decay and the tokens of the
@@ -31,15 +31,11 @@ long row per source); nothing else is computed in the training step.  The metric
 
 The rows are stretches of documents in the data line's frame (``[bos] document eos``, nstrain.data.frame; the frame is
 the line's, read from its state, and every checkpoint records it).  Every token of a row is a target of the training
-loss -- in a frame with a start token the start tokens too, each predicted from the end token before it.  The update's
-row reports the loss terms (``train/loss``, ``train/ce``, ``train/aux``) over the targets that are a document's tokens
-or its end token, the same targets in every frame (with a start token: the step's kept terms, nstrain.engine
-``exclude``; the loss the step minimises also counts the start-token targets).  The held-out losses
-(``val_<L>/<source>``, ``/mix``, ``/mean``, the long rows' and the moving average's) are means over the targets that
-are a document's tokens or its end token, the same targets in every frame.  (The targets are told by their id: a start
-token a document's text writes is left out with the others in a frame with a start token.)  With a start token the
-main validation's ``val_<L>/all/...`` (the long rows and the moving average have none) are the same means over every
-target (the training loss's own), and the start-token targets have their own reading (``val_<L>/docpos/start``).
+loss -- in a frame with a start token the start tokens too, each predicted from the end token before it --, and the
+update's row reports that loss, the one the step minimises (``train/loss``, ``train/ce``, ``train/aux``).  The
+held-out losses (``val_<L>/<source>``, ``/mix``, ``/mean``, the long rows' and the moving average's) are means over
+every target of the held-out rows, as the training loss counts them; in a frame with a start token the start-token
+targets also have their own reading (``val_<L>/docpos/start``, ``start_frac``: nstrain.probes.DocPosition).
 ``data/cycle`` is the whole's cycle: the line's own plus the cycles of the lines it was forked from
 (nstrain.data.work.Work.cycles_before), so a branch's rows count on from its parent's; ``nstrain stop
 --at-cycle-end``, ``nstrain status`` and the checkpoints count the line's own.
@@ -92,7 +88,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 
 import torch
 
@@ -233,8 +229,7 @@ class Trainer:
         self.data_state = json.loads((Path(c.data_work) / "state.json").read_text())
         self.frame = F.check(self.data_state["frame"])               # of every document of the rows
         self.eos_id = int(self.frame["eos_id"])                      # ends every document of the rows (the probes)
-        self.bos_id = self.frame["bos_id"]                           # starts every one, or None (the probes, the
-                                                                     # loss terms logged: the module documentation)
+        self.bos_id = self.frame["bos_id"]                           # starts every one, or None (the probes)
         self.cycles_before = Work.cycles_before(self.data_state)     # the cycles of the lines it was forked from
         self.line = Line(c.data_work, c.tokens_per_update, seed=c.data_seed, frame=self.frame)
         self.code = code_versions(self.data_state["tokenizer_sha256"])
@@ -383,12 +378,16 @@ class Trainer:
         os.replace(tmp, self.root / "heartbeat")
 
     def _rollback_marker(self, latest):
-        """rollback.json (``nstrain rollback``): {"to": update, "source_run": the SwanLab run it supersedes}."""
+        """rollback.json (``nstrain rollback``): {"to": update, "source_run": the SwanLab run it supersedes}; with no
+        ``latest``, the update of the fork point (the line starts from it again)."""
         p = self.root / "rollback.json"
         if not p.exists():
             return None
         m = json.loads(p.read_text())
-        if latest is None or latest.name != f"u{int(m['to']):08d}":
+        at = f"u{int(m['to']):08d}"
+        if latest is None and self.cfg.fork_from and Path(self.cfg.fork_from).name == at:
+            return m
+        if latest is None or latest.name != at:
             raise NeedsOperator(f"{p}: a rollback to update {m['to']}, but `latest` is {latest}; re-run "
                                 "`nstrain rollback`")
         return m
@@ -444,12 +443,14 @@ class Trainer:
         if rec is not None and not rec["ready"] and rec["kind"] == "continue":   # a continuation cut short
             return self._continue_run(meta, rec)
         if rec is not None and not rec["ready"]:                     # a creation / backfill cut short: finish it
-            self.wb.create(rec["run_id"], self._run_config(rec))
+            self.wb.create(rec["run_id"], self._run_config(rec), name=rec.get("name"))
             if rec["source"] is not None:
                 self.wb.backfill(rec["source"], rec["source_step"])
                 self.wb.confirm(rec["run_id"], rec["source_step"])
             if rec["kind"] == "rollback":
                 self.wb.supersede(rec["source"], rec["source_step"])
+            if rec.get("continues") is not None:
+                self._mark_continued(rec)
             rec = self.rec.save(dict(rec, ready=True))
         m = self.rollback
         if m is not None:
@@ -457,7 +458,7 @@ class Trainer:
                     and rec["source_step"] == m["to"]):
                 if self.wb.run is not None:
                     self.wb.finish()
-                rec = {"run_id": self._new_run("rollback", m["source_run"], int(m["to"]))}
+                self._new_run("rollback", m["source_run"], int(m["to"]), continues=(rec or {}).get("continues"))
             (self.root / "rollback.json").unlink()
             rec = self.rec.load()
             print(f"rollback to update {m['to']}: SwanLab run {rec['run_id']} (supersedes {m['source_run']})",
@@ -524,25 +525,35 @@ class Trainer:
 
     def _mark_continued(self, rec) -> None:
         """CONTINUED.json in the parent's run directory (nstrain.checks.CONTINUED): its start checks refuse it from now
-        on, its SwanLab run and backup repository being this line's."""
+        on, its SwanLab run (the continuation's, or after a rollback of it the rollback's) and backup repository being
+        this line's."""
         par = Path(rec["continues"]["run_dir"])
         if not par.is_dir():
             print(f"continue_parent: the parent's run directory {par} is not on this machine: nothing marks the parent "
                   "continued there (a start of it would log into this line's SwanLab run)", flush=True)
             return
         _write_atomic(par / CONTINUED, json.dumps({"line": self.cfg.name, "run_dir": str(self.cfg.run_dir),
-                                                   "update": int(rec["source_step"]), "run_id": rec["run_id"]},
+                                                   "update": int(rec["continues"]["update"]), "run_id": rec["run_id"]},
                                                   indent=1))
 
-    def _new_run(self, kind: str, source, step) -> str:
+    def _new_run(self, kind: str, source, step, continues: Optional[dict] = None) -> str:
+        """A new run (nstrain.tracker): of this line's name, or a rollback's of the name of the run it supersedes;
+        ``continues``: the line is a continuation (the record's entry, kept by its rollbacks)."""
         rid = self.wb.new_id()
-        rec = self.rec.save({"run_id": rid, "kind": kind, "source": source, "source_step": step, "ready": False})
-        self.wb.create(rid, self._run_config(rec))
+        rec = {"run_id": rid, "kind": kind, "source": source, "source_step": step, "ready": False}
+        if kind == "rollback":
+            rec["name"] = self.wb.name_of(source)
+        if continues is not None:
+            rec["continues"] = continues
+        rec = self.rec.save(rec)
+        self.wb.create(rid, self._run_config(rec), name=rec.get("name"))
         if source is not None:
             self.wb.backfill(source, step)
             self.wb.confirm(rid, step)                               # on the server before the line's own rows
         if kind == "rollback":
             self.wb.supersede(source, step)
+        if continues is not None:
+            self._mark_continued(rec)
         self.rec.save(dict(rec, ready=True))
         return rid
 
@@ -551,10 +562,11 @@ class Trainer:
         """The config entries of a run's origin (its record, tracker_run.json), given at its creation and every
         resume."""
         kind, source, step = rec.get("kind"), rec.get("source"), rec.get("source_step")
-        if kind == "continue":
-            return {"continues": rec["continues"]}
-        return {"rollback": {"rollback_of": source, "rollback_step": step},
-                "branch": {"parent_run": source, "parent_step": step}}.get(kind, {})
+        out = {"rollback": {"rollback_of": source, "rollback_step": step},
+               "branch": {"parent_run": source, "parent_step": step}}.get(kind, {})
+        if rec.get("continues") is not None:                         # a continuation, or a rollback of one
+            out = dict(out, continues=rec["continues"])
+        return out
 
     @staticmethod
     def _total_gib() -> float:
@@ -630,11 +642,11 @@ class Trainer:
             except ValueError as e:
                 raise NeedsOperator(str(e)) from None
             self.replicas.sync(self.model, self.opt)
-            self.replicas.engine(L, accum, self.bos_id)
+            self.replicas.engine(L, accum)
             rep = self.replicas.rep
         self.engine = StepEngine(self.model, self.opt, s.micro_rows, L, accum, c.optimizer.grad_clip,
                                  arena=self.arena, before_capture=lambda: self._warm_validation(L), data_parallel=rep,
-                                 after_attach=None if rep is None else self._hold_all, exclude=self.bos_id)
+                                 after_attach=None if rep is None else self._hold_all)
         print(f"engine {'' if rep is None else f'{rep.world} GPUs x '}{accum} x {s.micro_rows} x {L}"
               f"{' (beside other processes)' if self.shared else ''} captured "
               f"in {time.time() - t0:.0f} s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB", flush=True)
@@ -753,12 +765,6 @@ class Trainer:
                                    self.cfg.length(L, False).micro_rows if unit is None else unit, frame=self.frame)
         return self.val[L]
 
-    def _text_ce(self, per: torch.Tensor, targets: torch.Tensor) -> Tuple[float, float]:
-        """In a frame with a start token: (sum, count) of the per-token cross entropy ``per`` over the targets that
-        are not a start token (a document's tokens and its end token: the targets of a held-out loss)."""
-        text = targets != self.frame["bos_id"]
-        return float((per.double() * text).sum()), float(text.sum())
-
     def _val_batch(self, L: int) -> int:
         """Validation micro-batch rows: the training shape's micro_rows when it divides L's own (the strata's row
         counts are multiples of that; the kernels' per-shape caches are then the training ones), else their greatest
@@ -840,14 +846,11 @@ class Trainer:
     def _validate(self, L: int, recipe: dict) -> dict:
         """The held-out loss of every source at length L (``val_<L>/<source>``: its strata's losses weighted by their
         shares of the source), and over the sources of the update's recipe ``recipe`` ({source: weight}): weighted
-        by the recipe (``val_<L>/mix``) and unweighted (``.../mean``).  In a frame with a start token these are over
-        the targets that are a document's tokens or its end token, and ``val_<L>/all/<source>``, ``/all/mix``,
-        ``/all/mean`` are the same over every target (the held-out estimate of the training loss); in a frame
-        without one every target is such a target.  The dendritic neuron layers are probed on the same rows
+        by the recipe (``val_<L>/mix``, the held-out estimate of the training loss) and unweighted (``.../mean``), over
+        every target (the module documentation).  The dendritic neuron layers are probed on the same rows
         (``val_<L>/dendritic/...``, nstrain.probes)."""
         key = f"val_{L}"
-        out, got, every = {}, {}, {}
-        bos = self.frame["bos_id"]
+        out, got = {}, {}
         mb = self._val_batch(L)
         probe = DendriticProbe(self.eos_id, bos_id=self.bos_id)
         hprobe = HippocampalProbe(self.eos_id, L, attn_stride=ATTN_STRIDE_ROWS, bos_id=self.bos_id)
@@ -855,9 +858,9 @@ class Trainer:
         with probing(self.model, probe, hprobe):
             for name, strata in self._val_rows(L).items():
                 self._beat(f"validation {name}")
-                acc = acc_all = tot = kept = 0.0
+                acc = tot = 0.0
                 for _, share, arr in strata:
-                    s = t_sum = t_n = 0.0
+                    s = 0.0
                     with self.arena.use():                           # (in the arena: memory the trainer holds)
                         for i in range(0, arr.shape[0], mb):
                             w = torch.from_numpy(arr[i:i + mb]).to(self.dev)
@@ -866,34 +869,17 @@ class Trainer:
                             hprobe.row(x)
                             per = self.model.per_token_ce(x, y)
                             s += float(per.mean())
-                            if bos is not None:
-                                a, b = self._text_ce(per, y)
-                                t_sum, t_n = t_sum + a, t_n + b
                             docpos.add(name, x, y, per)
                             del w, x, y, per
-                    all_targets = s / (arr.shape[0] // mb)
-                    if bos is None:
-                        acc += share * all_targets
-                    elif t_n:                                        # (a stratum without such a target is left out)
-                        acc += share * (t_sum / t_n)
-                        kept += share
-                    acc_all += share * all_targets
+                    acc += share * s / (arr.shape[0] // mb)
                     tot += share
-                if bos is not None and not kept:
-                    raise RuntimeError(f"validation: the held-out rows of {name} at length {L} hold no target but "
-                                       "start tokens")
-                got[name] = out[f"{key}/{name}"] = acc / (tot if bos is None else kept)
-                if bos is not None:
-                    every[name] = out[f"{key}/all/{name}"] = acc_all / tot
+                got[name] = out[f"{key}/{name}"] = acc / tot
         mine = {n: float(w) for n, w in recipe.items() if w > 0}
         missing = sorted(n for n in mine if n not in got)
         if missing:
             raise RuntimeError(f"validation: no held-out rows of the recipe's sources {missing} at length {L}")
         out[f"{key}/mix"] = sum(got[n] * w for n, w in mine.items()) / sum(mine.values())
         out[f"{key}/mean"] = sum(got[n] for n in mine) / len(mine)
-        if bos is not None:
-            out[f"{key}/all/mix"] = sum(every[n] * w for n, w in mine.items()) / sum(mine.values())
-            out[f"{key}/all/mean"] = sum(every[n] for n in mine) / len(mine)
         out.update(docpos.metrics(key, mine))
         out.update(dendritic_metrics(key, probe))
         out.update(hippocampal_metrics(key, hprobe))
@@ -903,10 +889,9 @@ class Trainer:
     def _validate_ema(self, L: int, recipe: dict) -> dict:
         """The held-out loss of the parameters' moving average (the average swapped into the parameters for the
         forwards, then back): every source at length L on all its rows (``ema/val_<L>/<source>``, ``/mix``,
-        ``/mean`` as ``_validate``, over the same targets, no probes) and, when the model's longest context exceeds L,
-        one long row per source (the first row of its largest stratum; ``ema/val_<P>/...``)."""
+        ``/mean`` as ``_validate``, no probes) and, when the model's longest context exceeds L, one long row per
+        source (the first row of its largest stratum; ``ema/val_<P>/...``)."""
         out = {}
-        bos = self.frame["bos_id"]
         self._beat("validation of the moving average")
         self._swap_ema()
         try:
@@ -916,30 +901,18 @@ class Trainer:
             for P, mb, one in lengths:
                 key, got = f"ema/val_{P}", {}
                 for name, strata in self._val_rows(P, unit=1 if one else None).items():
-                    acc = tot = kept = 0.0
+                    acc = tot = 0.0
                     for _, share, arr in (sorted(strata, key=lambda t: -t[1])[:1] if one else strata):
                         n_rows = 1 if one else arr.shape[0]
-                        s = t_sum = t_n = 0.0
+                        s = 0.0
                         with self.arena.use():
                             for i in range(0, n_rows, mb):
                                 w = torch.from_numpy(arr[i:i + mb]).to(self.dev)
-                                x, y = w[:, :-1].contiguous(), w[:, 1:].contiguous()
-                                if bos is None:
-                                    s += float(self.model.loss(x, y).ce)
-                                else:                                # (the loss's own per-token values)
-                                    a, b = self._text_ce(self.model.per_token_ce(x, y), y)
-                                    t_sum, t_n = t_sum + a, t_n + b
-                                del w, x, y
-                        if bos is None:
-                            acc += share * (s / max(1, n_rows // mb))
-                        elif t_n:                                    # (a stratum without such a target: left out)
-                            acc += share * (t_sum / t_n)
-                            kept += share
+                                s += float(self.model.loss(w[:, :-1].contiguous(), w[:, 1:].contiguous()).ce)
+                                del w
+                        acc += share * s / max(1, n_rows // mb)
                         tot += share
-                    if bos is not None and not kept:
-                        raise RuntimeError(f"validation of the moving average: the held-out rows of {name} at length "
-                                           f"{P} hold no target but start tokens")
-                    got[name] = out[f"{key}/{name}"] = acc / (tot if bos is None else kept)
+                    got[name] = out[f"{key}/{name}"] = acc / tot
                 mine = {n: float(w) for n, w in recipe.items() if w > 0}
                 out[f"{key}/mix"] = sum(got[n] * w for n, w in mine.items()) / sum(mine.values())
                 out[f"{key}/mean"] = sum(got[n] for n in mine) / len(mine)
@@ -959,10 +932,10 @@ class Trainer:
     @torch.no_grad()
     def _probe_long(self, seg: int, recipe: dict) -> dict:
         """The long-row probe: every source's held-out rows of the model's longest context ``self.probe_len``
-        (``val_<P>/<source>``, ``/mix``, ``/mean`` as ``_validate``, over the same targets, from the per-token cross
-        entropy, one row at a time), the loss by position in segments of ``seg`` tokens (the training length):
-        ``val_<P>/pos/seg<k>`` weighted by the recipe and ``.../last_over_first``; the dendritic probe over the long
-        rows, with the firing rate by segment (``val_<P>/dendritic/...``, nstrain.probes)."""
+        (``val_<P>/<source>``, ``/mix``, ``/mean`` as ``_validate``, from the per-token cross entropy, one row at a
+        time), the loss by position in segments of ``seg`` tokens (the training length): ``val_<P>/pos/seg<k>``
+        weighted by the recipe and ``.../last_over_first``; the dendritic probe over the long rows, with the firing
+        rate by segment (``val_<P>/dendritic/...``, nstrain.probes)."""
         P, key = self.probe_len, f"val_{self.probe_len}"
         if P % seg:
             raise RuntimeError(f"long probe: the length {P} is not a multiple of the training length {seg}")
@@ -971,15 +944,12 @@ class Trainer:
         hprobe = HippocampalProbe(self.eos_id, seg, attn_stride=ATTN_STRIDE_LONG, bos_id=self.bos_id)
         docpos = DocPosition(self.frame, P)
         out, got, pos = {}, {}, {}
-        bos = self.frame["bos_id"]
         with probing(self.model, probe, hprobe):
             for name, strata in self._val_rows(P, unit=1).items():
                 self._beat(f"long probe {name}")
-                acc, whole, tot = torch.zeros(n_seg, dtype=torch.float64), 0.0, 0.0
-                w_seg, w_row = torch.zeros(n_seg, dtype=torch.float64), 0.0   # (with a start token) the shares of
-                for _, share, arr in strata:                                  # the strata with targets counted
+                acc, tot = torch.zeros(n_seg, dtype=torch.float64), 0.0
+                for _, share, arr in strata:
                     s = torch.zeros(n_seg, dtype=torch.float64)
-                    n = torch.zeros(n_seg, dtype=torch.float64)      # (with a start token) the targets counted
                     with self.arena.use():                           # (in the arena: memory the trainer holds)
                         for i in range(arr.shape[0]):
                             w = torch.from_numpy(arr[i:i + 1]).to(self.dev)
@@ -987,33 +957,13 @@ class Trainer:
                             probe.row(x)
                             hprobe.row(x)
                             per = self.model.per_token_ce(x, y)
-                            if bos is None:
-                                s += per.view(n_seg, seg).mean(dim=1).double().cpu()
-                            else:                                    # the targets but the start tokens
-                                text = (y != bos).view(n_seg, seg)
-                                s += (per.view(n_seg, seg).double() * text).sum(dim=1).cpu()
-                                n += text.sum(dim=1).double().cpu()
+                            s += per.view(n_seg, seg).mean(dim=1).double().cpu()
                             docpos.add(name, x, y, per)
                             del w, x, y, per
-                    if bos is None:
-                        acc += share * s / arr.shape[0]
-                    else:                                            # a segment's and the rows' means over them (a
-                        has = n > 0                                  # segment without such a target is left out)
-                        acc[has] += share * s[has] / n[has]
-                        w_seg[has] += share
-                        if float(n.sum()):
-                            whole += share * float(s.sum() / n.sum())
-                            w_row += share
+                    acc += share * s / arr.shape[0]
                     tot += share
-                if bos is None:
-                    pos[name] = acc / tot                            # (n_seg,) the source's loss by segment
-                    got[name] = out[f"{key}/{name}"] = float(pos[name].mean())
-                else:
-                    if not bool((w_seg > 0).all()):
-                        raise RuntimeError(f"long probe: a segment of the held-out rows of {name} at length {P} "
-                                           "holds no target but start tokens")
-                    pos[name] = acc / w_seg
-                    got[name] = out[f"{key}/{name}"] = whole / w_row
+                pos[name] = acc / tot                                # (n_seg,) the source's loss by segment
+                got[name] = out[f"{key}/{name}"] = float(pos[name].mean())
         mine = {n: float(w) for n, w in recipe.items() if w > 0}
         missing = sorted(n for n in mine if n not in got)
         if missing:
@@ -1160,10 +1110,8 @@ class Trainer:
             eng = None                                               # (no reference left on the engine: a switch of
             last_u = u                                               # mode below frees it with the arena)
             now = time.time()
-            kept = "" if self.bos_id is None else "_kept"               # (the same targets in every frame: the
-            row = {"tokens": self.tokens, "train/loss": metrics["loss" + kept],   # module documentation)
-                   "train/ce": metrics["ce" + kept], "train/aux": metrics["aux" + kept],
-                   "train/grad_norm": metrics["grad_norm"], "train/lr": lr,
+            row = {"tokens": self.tokens, "train/loss": metrics["loss"], "train/ce": metrics["ce"],
+                   "train/aux": metrics["aux"], "train/grad_norm": metrics["grad_norm"], "train/lr": lr,
                    "train/weight_decay": c.optimizer.weight_decay * wd_scale, "train/batch_tokens": u.inputs.numel(),
                    **{f"train/grad_norm/{g}": v for g, v in metrics["grad_norms"].items()},
                    **{f"train/grad_norm/{b}": v for b, v in metrics["grad_norm_buckets"].items()},

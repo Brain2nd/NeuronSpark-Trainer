@@ -33,7 +33,7 @@ produces lives next to it (checkpoints/, run.log, heartbeat, tracker_run.json, s
              "from_tokens": 2e9},             # average moves by (update tokens / horizon) per update, starting as a
                                               # copy of the parameters at from_tokens trained (the warmup's end);
                                               # validated beside the parameters (ema/val_<L>/...); null: none
-     "metrics": "2026-12-09",                 # the version of the metric set the line records (nstrain.probes
+     "metrics": "2026-12-11",                 # the version of the metric set the line records (nstrain.probes
                                               # METRICS_VERSION): a trainer computing another set refuses to start
                                               # (allow_changes "metrics" lets a line adopt the code's)
      "checkpoints": {"every_tokens": 2e9, "keep_last": 3},
