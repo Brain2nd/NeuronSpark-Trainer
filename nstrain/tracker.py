@@ -17,23 +17,28 @@ SwanLab Cloud (swanlab.cn) is reachable from mainland China and from outside it.
   branch's with ``continues`` (the parent line, the fork update and tokens, the parent's settings).
 * Rollback (continuing from an earlier checkpoint on purpose, with different results; a branch's, from its fork point
   too): a new run of the old run's name (:meth:`name_of`; a continuation's run has its parent's), backfilled from the
-  old run's server history up to S (every step, checked: :meth:`history`), with ``rollback_of`` / ``rollback_step``
-  in its config, and ``continues`` when the line is a continuation (its rows up to the fork are still the parent's).
+  old run's server history up to S (every step, checked: :meth:`history`; every metric of every row checked on the
+  new run: :meth:`confirm`), with ``rollback_of`` / ``rollback_step`` in its config, and ``continues`` when the line
+  is a continuation (its rows up to the fork are still the parent's).
   SwanLab cannot rename, tag or regroup an existing run (neither its SDK nor its API has a setter, and a resume
   ignores a new name), so the old run is left as it is (:meth:`supersede` says so); nothing is deleted.
 * Branch: a new run, backfilled from the parent run's server history up to the fork update; ``parent_run`` /
   ``parent_step`` in its config.
 * The run of a line is recorded in ``<ckpt_root>/tracker_run.json`` (:class:`RunRecord`) as soon as it is created, with
-  the backfill still to do; it is marked ready once the server holds every backfilled step (:meth:`confirm`: the
-  client delivers asynchronously, a process killed before that loses what it had not sent, and the run's later rows
-  would then make the hole permanent).  A restart (before or after the line's first checkpoint, during a backfill)
-  resumes that run and completes the backfill (SwanLab drops steps at or below the last one it holds), so a line never
-  gets a second run by accident.
+  the backfill still to do; it is marked ready once the server holds every backfilled row with every metric
+  (:meth:`confirm`: the client delivers asynchronously, a process killed before that loses what it had not sent, and
+  the run's later rows would then make the hole permanent).  A restart (before or after the line's first checkpoint,
+  during a backfill) resumes that run and completes the backfill (SwanLab drops steps at or below the last one it
+  holds), so a line never gets a second run by accident.
 * Every call to the SwanLab service made by the tracker (start, history reads) is retried with backoff for up to
   ``retry_s`` seconds (an outage stalls the start of a run instead of failing it).  Logging during the run is
   asynchronous in the SwanLab client, which keeps every row it has not delivered and retries it without limit
   (measured 2026-12-05: a 20 s and a 5 min outage in the middle of a run, every row on the server afterwards);
   ``finish`` waits until the client has delivered everything, also through an outage.
+* A history request for several metric keys can come back without some of them, and without an error (swanlab.cn,
+  2026-12-11: three reads of one run's rows above an update returned 1,891, 1,907 and 1,923 of the 1,923 keys that
+  have points there): a key that a request returns without points is asked for alone, up to READ_TRIES times
+  (:meth:`Tracker._read`).
 * Rows the server never received (a crash loses what the client had not sent) are sent again at the resume from the
   rows stored in the checkpoints (nstrain.trainer): the line's curve has no hole as long as the missing updates come
   after the server's last one (the server drops steps at or below it).
@@ -62,6 +67,8 @@ import swanlab
 
 AXIS = "tokens"
 KEYS_PER_READ = 50                                                   # metric keys per history request
+READ_TRIES = 3                                                       # requests for a key alone (Tracker._read)
+CONFIRM_RTOL = 1e-12                                                 # SwanLab returns a float64 within an ulp or two
 
 
 class ContinuationRefused(RuntimeError):
@@ -171,17 +178,34 @@ class Tracker:
         return q or None
 
     def _read(self, exp, keys: List[str], above: Optional[int], upto: Optional[int]) -> Dict[int, dict]:
-        """``{step: {key: value}}`` of ``keys`` with ``above < step <= upto``, every point (``all=True``)."""
+        """``{step: {key: value}}`` of ``keys`` with ``above < step <= upto``, every point (``all=True``).  A request
+        for several keys can come back without some of them, without an error: a key that a request returns without
+        points is asked for alone, up to READ_TRIES times, and taken to have no point in the range only when none of
+        those requests returns one."""
         got: Dict[int, dict] = {}
         n = 0
-        for i in range(0, len(keys), KEYS_PER_READ):
-            m = exp.metrics(keys=keys[i:i + KEYS_PER_READ], all=True, ignore_timestamp=True,
-                            range_query=self._range(above, upto))
+
+        def ask(ks: List[str]) -> set:
+            nonlocal n
+            have = set()
+            m = exp.metrics(keys=ks, all=True, ignore_timestamp=True, range_query=self._range(above, upto))
             for ent in m.get("list", []):
                 for p in ent.get("metrics", []):
                     got.setdefault(int(p["step"]), {})[ent["key"]] = p["value"]
+                    have.add(ent["key"])
                     n += 1
                     self._tick(n)
+            return have
+
+        none = []
+        for i in range(0, len(keys), KEYS_PER_READ):
+            ks = keys[i:i + KEYS_PER_READ]
+            have = ask(ks)
+            none += [k for k in ks if k not in have]
+        for k in none:
+            for _ in range(READ_TRIES):
+                if ask([k]):
+                    break
         return got
 
     def steps(self, path: str, above: Optional[int] = None, upto: Optional[int] = None) -> set:
@@ -248,31 +272,38 @@ class Tracker:
         """The steps the server holds for ``run_id`` from ``lo`` on."""
         return self.steps(self._path(run_id), above=lo - 1)
 
-    def backfill(self, src_run_id: str, upto: int) -> int:
+    def backfill(self, src_run_id: str, upto: int) -> Dict[int, dict]:
         """Log the source run's server rows up to ``upto`` into the current run (rows at or below the current run's
-        last step are dropped by SwanLab, so a backfill interrupted by a restart is completed by running it again)."""
-        n = 0
+        last step are dropped by SwanLab, so a backfill interrupted by a restart is completed by running it again).
+        Returns the rows, ``{step: row}``, for :meth:`confirm`."""
+        rows: Dict[int, dict] = {}
         for row in self.history(self._path(src_run_id), upto=upto, complete=True):
             step = row.pop("_step")
             self.log(step, row)
-            n += 1
-            self._tick(n)
-        return n
+            rows[step] = row
+            self._tick(len(rows))
+        return rows
 
-    def confirm(self, run_id: str, upto: int, steps: Optional[Iterable[int]] = None) -> None:
-        """Wait until the server holds steps 1..``upto`` of ``run_id`` (``steps``: those steps instead; a backfill's
-        rows, rows sent again: the client delivers them asynchronously, and a process killed before that loses what it
-        had not sent), retried like every call."""
-        path = self._path(run_id)
-        want = sorted(set(int(s) for s in steps)) if steps is not None else list(range(1, upto + 1))
-        lo = (want[0] - 1) if want else 0
+    def confirm(self, run_id: str, rows: Dict[int, dict]) -> None:
+        """Wait until the server holds ``rows`` (``{step: row}``: a backfill's rows, rows sent again) in ``run_id``,
+        every number of every row (within CONFIRM_RTOL; NaN and an infinity come back as NaN): the client delivers
+        them asynchronously, and a process killed before that loses what it had not sent -- a step on the server is no
+        proof that every metric of it is.  Retried like every call."""
+        rows = {int(s): r for s, r in rows.items()}
+        keys = sorted({k for r in rows.values() for k, v in r.items() if _number(v)})
+        if not keys:
+            return
+        path, lo, top = self._path(run_id), min(rows), max(rows)
+        n = sum(1 for r in rows.values() for v in r.values() if _number(v))
 
         def go():
-            got = set(self._read(self._api().run(path), [AXIS], lo, upto))
-            missing = [s for s in want if s not in got]
-            if missing:
-                raise RuntimeError(f"{len(missing)} of the steps {want[0]}..{want[-1]} are not on the server yet "
-                                   f"(first {missing[0]}, last {missing[-1]})")
+            got = self._read(self._api().run(path), keys, lo - 1, top)
+            bad = [(s, k) for s in sorted(rows) for k, v in rows[s].items()
+                   if _number(v) and not _same(v, got.get(s, {}).get(k))]
+            if bad:
+                raise RuntimeError(f"{len(bad)} of the {n} values of steps {lo}..{top} are not on the server as "
+                                   f"logged (first: step {bad[0][0]}, {bad[0][1]}; last: step {bad[-1][0]}, "
+                                   f"{bad[-1][1]})")
         self._retry(f"rows of {run_id} on the server", go)
 
     def supersede(self, run_id: str, at: int) -> None:
@@ -340,3 +371,18 @@ class Tracker:
 
 
 REPLAY_KEYS = ("train/loss", "train/grad_norm", "sys/gpu_shared")    # what check_replay compares
+
+
+def _number(v) -> bool:
+    return isinstance(v, (int, float))                               # (a bool is an int: logged as 0 / 1)
+
+
+def _same(logged, got) -> bool:
+    """``got``, read back from the server, is the number ``logged`` (NaN and an infinity are stored as NaN)."""
+    try:
+        a, b = float(logged), float(got)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(a):
+        return math.isnan(b) or a == b
+    return a == b or abs(a - b) <= CONFIRM_RTOL * max(abs(a), abs(b))

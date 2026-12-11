@@ -392,10 +392,10 @@ class Trainer:
                                 "`nstrain rollback`")
         return m
 
-    def _resend(self, rows: Optional[dict] = None) -> list:
+    def _resend(self, rows: Optional[dict] = None) -> dict:
         """Rows of updates up to this checkpoint that the SwanLab server never received (a crash before the client
         delivered them) are logged again from the rows the checkpoints carry (``rows``, {update: row}: those given
-        instead, a continuation's fork checkpoint's).  Returns the updates sent."""
+        instead, a continuation's fork checkpoint's).  Returns the rows sent, {update: row}."""
         if rows is None:
             rows = {}
             for d in self.ckpts.complete():
@@ -403,7 +403,7 @@ class Trainer:
                     for step, row in json.loads((d / "trainer.json").read_text()).get("rows", []):
                         rows[int(step)] = row
         if not rows:
-            return []
+            return {}
         have = self.wb.steps_from(self.run_id, min(rows))
         top = max(have) if have else min(rows) - 1
         late = [k for k in sorted(rows) if k not in have and k > top]
@@ -415,7 +415,7 @@ class Trainer:
         if holes:
             print(f"warning: the SwanLab run lacks updates {holes[:20]} below its last one ({top}); they cannot be "
                   "sent again", flush=True)
-        return late
+        return {k: rows[k] for k in late}
 
     def _next_update(self, at: int):
         """The next update (of cycle ``at`` or later); None at the end of the line or when a stop is requested while
@@ -445,8 +445,7 @@ class Trainer:
         if rec is not None and not rec["ready"]:                     # a creation / backfill cut short: finish it
             self.wb.create(rec["run_id"], self._run_config(rec), name=rec.get("name"))
             if rec["source"] is not None:
-                self.wb.backfill(rec["source"], rec["source_step"])
-                self.wb.confirm(rec["run_id"], rec["source_step"])
+                self.wb.confirm(rec["run_id"], self.wb.backfill(rec["source"], rec["source_step"]))
             if rec["kind"] == "rollback":
                 self.wb.supersede(rec["source"], rec["source_step"])
             if rec.get("continues") is not None:
@@ -516,7 +515,7 @@ class Trainer:
                         rows.setdefault(int(step), row)
         sent = self._resend(rows)
         if sent:
-            self.wb.confirm(rec["run_id"], max(sent), steps=sent)
+            self.wb.confirm(rec["run_id"], sent)
         self._mark_continued(rec)
         self.rec.save(dict(rec, ready=True))
         print(f"SwanLab run {rec['run_id']}: continued after update {self.update} (the parent line "
@@ -547,9 +546,8 @@ class Trainer:
             rec["continues"] = continues
         rec = self.rec.save(rec)
         self.wb.create(rid, self._run_config(rec), name=rec.get("name"))
-        if source is not None:
-            self.wb.backfill(source, step)
-            self.wb.confirm(rid, step)                               # on the server before the line's own rows
+        if source is not None:                                       # on the server, every metric of every row,
+            self.wb.confirm(rid, self.wb.backfill(source, step))     # before the line's own rows
         if kind == "rollback":
             self.wb.supersede(source, step)
         if continues is not None:
